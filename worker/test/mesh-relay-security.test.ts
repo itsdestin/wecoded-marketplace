@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
-import { bytesOf, holdHeader, inRoom, makeSet, rosterRemove } from "./mesh-helpers";
+import { runDurableObjectAlarm } from "cloudflare:test";
+import { Conn, bytesOf, holdHeader, inRoom, makeSet, rosterRemove, stubFor } from "./mesh-helpers";
 
 // Fixes for the white-hat review of the relay (2026-12-04). Each test is the reviewer's attack; it succeeded on the relay before the fix.
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
@@ -45,3 +46,27 @@ describe("S5: no member can empty the roster group", () => {
   });
 });
 
+
+describe("F-2: an idle erase does not let a REMOVED first device re-create the room", () => {
+  const idleErase = async (room: string, conns: Conn[]) => {
+    for (const c of conns) c.ws.close(1000, "bye"); // a live socket counts as activity and keeps the set
+    await Promise.all(conns.map((c) => c.closed));
+    await sleep(50);
+    await inRoom(room, (r) => { const base = Date.now(); r.now = () => base + 91 * 86_400_000; });
+    await runDurableObjectAlarm(stubFor(room));
+  };
+  it("the first device, removed by B, is refused after the 90-day erase (threat model R-6)", async () => {
+    const { room, devices, conns } = await makeSet(["A", "B"]);
+    expect((await rosterRemove(conns[1]!, devices[0]!.dev)).h.op).toBe("ok");
+    await idleErase(room, conns);
+    const back = await Conn.open(room);
+    expect((await back.auth(devices[0]!, { firstDevice: true })).h.r).toBe("refused");
+  });
+  it("a first device that was never removed can still start the set again after the idle erase", async () => {
+    const { room, devices, conns } = await makeSet(["A"]);
+    await idleErase(room, conns);
+    await inRoom(room, (r) => { r.now = () => Date.now(); });
+    const back = await Conn.open(room);
+    expect((await back.auth(devices[0]!, { firstDevice: true })).h.r).toBe("ok");
+  });
+});

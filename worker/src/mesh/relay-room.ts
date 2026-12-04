@@ -418,6 +418,7 @@ export class MeshRelayRoom {
       if (this.activeDevices().length > 0 || this.rosterRowCount() > 0) return fail("refused", CLOSE_AUTH_FAILED, "refused");
       // A set whose last device was removed is retired for good (finding 7): the same key cannot resurrect the room id.
       if (this.metaNum("retired", 0) === 1) return fail("refused", CLOSE_AUTH_FAILED, "refused");
+      if (this.bannedIds().includes(dev)) return fail("refused", CLOSE_AUTH_FAILED, "refused"); // removed before an idle erase (F-2)
       const signKey = h.signKey;
       if (typeof signKey !== "string") return fail("refused", CLOSE_AUTH_FAILED, "refused");
       // Self-certifying names: the room and the device id must both be derived from the key presented.
@@ -444,6 +445,13 @@ export class MeshRelayRoom {
     await this.arm();
     this.send(ws, { op: "auth-result", r: "ok", created, usage: this.usage(), devices: this.activeDevices(), ...this.idOf(h) });
     this.announcePresence(dev, "on");
+  }
+  /** Device ids (hex) the relay must never let start the room again: removed devices of this life, plus any carried over from an earlier idle erase. */
+  private bannedIds(): string[] {
+    const carried = this.metaText("banned");
+    const out = new Set<string>(carried ? (JSON.parse(carried) as string[]) : []);
+    for (const r of this.q(`SELECT dev FROM roster WHERE removed=1`)) out.add(String(r.dev));
+    return [...out].slice(0, MAX_KNOWN_KEYS);
   }
   private rosterRowCount(): number { return Number(this.q(`SELECT count(*) n FROM roster`)[0]!.n); }
 
@@ -1099,10 +1107,14 @@ export class MeshRelayRoom {
    *  an idle (90-day) erase leaves none, because then the owner's own key legitimately starts a new set. */
   async eraseAsync(why: "idle" | "emptied" = "idle"): Promise<void> {
     for (const w of this.state.getWebSockets()) this.close(w, CLOSE_SET_ERASED, "set erased");
+    // WHY the removed devices' ids outlive an idle erase (white-hat/standards review F-2, threat model R-6): the room name is derived from the FIRST device's
+    // key, so once the room is empty that key alone could start it again, even if that device had been removed. Only ids are kept (no keys, no frames).
+    const banned = why === "idle" ? this.bannedIds() : [];
     await this.state.storage.deleteAll();
     // WHY explicit: do not rely on deleteAll() also clearing the alarm; an erased set must not wake on its old schedule.
     await this.state.storage.deleteAlarm();
     this.init();
+    if (banned.length) this.metaSet("banned", JSON.stringify(banned));
     if (why === "emptied") this.metaSet("retired", 1);
     meshLog("erased", null);
   }
