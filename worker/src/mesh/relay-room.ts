@@ -189,9 +189,12 @@ export class MeshRelayRoom {
     if (bytes >= cap) return "full";
     return bytes >= cap * NEARLY_FULL_FRACTION ? "nearly-full" : "ok";
   }
+  /** The per-set relay switch. WHY stored in `meta` (durable storage), not memory: the room object is evicted when idle, and a switch that
+   *  quietly came back ON after a nap would hold data the owner told the relay not to keep. Default (no row) is ON: the relay is on from first pairing (design 2.5). */
+  private holdingOn(): boolean { return this.metaNum("holding_off", 0) !== 1; }
   private usage(): MeshUsage {
     const bytes = this.totalBytes();
-    return { bytes, cap: this.cap(), fill: this.fillOf(bytes), paired: this.metaNum("paired") === 1 };
+    return { bytes, cap: this.cap(), fill: this.fillOf(bytes), paired: this.metaNum("paired") === 1, holding: this.holdingOn() };
   }
 
   // ---------------------------------------------------------------- connect
@@ -343,6 +346,7 @@ export class MeshRelayRoom {
         case "roster-put": return await this.rosterPut(ws, a, h);
         case "meet-open": return await this.meetOpen(ws, a, h);
         case "usage": return this.send(ws, { op: "usage-result", ...this.idOf(h), usage: this.usage() });
+        case "holding": return this.setHolding(ws, a, h);
         // Unknown ops are answered, not punished: a newer app may speak an op this relay lacks.
         default: return this.send(ws, { op: "error", ...this.idOf(h), reason: "unknown-op" });
       }
@@ -443,10 +447,24 @@ export class MeshRelayRoom {
   }
   private rosterRowCount(): number { return Number(this.q(`SELECT count(*) n FROM roster`)[0]!.n); }
 
+  // ---------------------------------------------------------------- relay on/off (per set)
+  /** WHY off only stops NEW holds: frames already held belong to devices that have not received them yet; throwing them away on a switch would lose
+   *  messages. They stay, are still fetched, acknowledged and expired as usual. WHY announced to every device: a device that thinks the relay is
+   *  holding for it would otherwise send and wait for a phone that never gets the data. */
+  private setHolding(ws: WebSocket, a: Att, h: Record<string, unknown>): void {
+    if (typeof h.on !== "boolean") return this.send(ws, { op: "refused", ...this.idOf(h), reason: "bad-header" });
+    const changed = h.on !== this.holdingOn();
+    this.metaSet("holding_off", h.on ? 0 : 1);
+    this.send(ws, { op: "ok", ...this.idOf(h) });
+    if (changed) this.broadcast({ op: "holding-changed", on: h.on, by: a.dev }, { exceptDev: a.dev });
+  }
+
   // ---------------------------------------------------------------- hold
   private hold(ws: WebSocket, a: Att, h: Record<string, unknown>, payload: Uint8Array): void {
     const idf = this.idOf(h);
     if (this.flood(ws, this.recentHolds, RATE_MAX_HOLDS)) return this.send(ws, { op: "over-limit", ...idf, why: "rate" });
+    // WHY a named refusal, never a silent drop: the sender must learn this frame was NOT held so it keeps it and offers it again later.
+    if (!this.holdingOn()) return this.send(ws, { op: "refused", ...idf, reason: "relay-off" });
     if (payload.byteLength === 0) return this.send(ws, { op: "refused", ...idf, reason: "empty-frame" });
     if (payload.byteLength > this.limits.maxFrame) return this.send(ws, { op: "over-limit", ...idf, why: "frame" });
     if (!isGroupName(h.g) || !isHex(h.session, SESSION_HEX) || !isCount(h.n) || h.n < 1) return this.send(ws, { op: "refused", ...idf, reason: "bad-header" });
