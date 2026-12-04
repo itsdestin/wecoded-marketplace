@@ -16,12 +16,14 @@ describe("finding 8: the relay carries no mutual-removal opinion of its own", ()
     const { room } = await makeSet(["a"]);
     expect(await inRoom(room, (r) => (r as any).mutualWinner)).toBeUndefined();
   });
-  it("A removes B, B's concurrent removal of A is accepted: both are out (the conservative reading; a ban only reduces who may connect)", async () => {
+  // WHY changed (white-hat review S1): the relay no longer accepts a removal from an already-removed signer, so the first removal to arrive wins here; the app
+  // still decides mutual removal among its own devices. See mesh-relay-security.test.ts.
+  it("A removes B; B's concurrent removal of A is refused at the relay (the first removal wins there)", async () => {
     const { room, devices, conns } = await makeSet(["a", "b", "c"]);
     const [a, , c] = conns as [Conn, Conn, Conn];
     expect((await rosterRemove(a, devices[1]!.dev)).h.op).toBe("ok");
-    expect((await rosterRemove(c, devices[0]!.dev, { signer: devices[1]! })).h.op).toBe("ok");
-    expect(await active(room)).toEqual([devices[2]!.dev]);
+    expect((await rosterRemove(c, devices[0]!.dev, { signer: devices[1]! })).h.reason).toBe("signer-removed");
+    expect(await active(room)).toEqual([devices[0]!.dev, devices[2]!.dev].sort());
   });
   it("a ban follows only what a CURRENT member signed: a removal with a bad signature or from a non-member bans nobody", async () => {
     const { room, devices, conns } = await makeSet(["a", "b", "c"]);

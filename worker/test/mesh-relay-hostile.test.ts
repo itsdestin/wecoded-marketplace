@@ -121,7 +121,7 @@ describe("flood", () => {
     for (let i = 0; i < 400; i++) conns[0]!.send({ op: "usage" });
     await conns[0]!.waitClosed(20_000);
     expect((await conns[1]!.call({ op: "usage" })).h.op).toBe("usage-result");
-  });
+  }, 30_000); // WHY 30 s: waitClosed allows 20 s for the relay to hang up on the flood, but vitest's default 5 s cut the test off first on a busy machine
   it("sockets that never answer their challenge are swept and do not exhaust the connection slots", async () => {
     const d = await newDevice();
     const t = Date.now();

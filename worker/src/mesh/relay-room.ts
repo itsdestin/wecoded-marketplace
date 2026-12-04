@@ -567,6 +567,10 @@ export class MeshRelayRoom {
 
   private dropGroupOp(ws: WebSocket, h: Record<string, unknown>): void {
     if (!isGroupName(h.g)) return this.send(ws, { op: "refused", ...this.idOf(h), reason: "bad-header" });
+    // WHY control groups are never dropped (white-hat review S5): the roster group holds the removal bundles and entries an offline device still needs, and
+    // any member could empty it. Design 5.6 honours `drop` only for a deleted chat; the relay cannot see the app's log, so the simplest safe rule it can
+    // enforce is "never the roster". (A chat's group can still be dropped by a member; that is announced as `released` and writers re-offer, INV-3.)
+    if (isControlGroup(h.g)) return this.send(ws, { op: "refused", ...this.idOf(h), reason: "control-group" });
     if (!this.q(`SELECT 1 FROM groups WHERE g=?`, h.g)[0]) return this.send(ws, { op: "refused", ...this.idOf(h), reason: "unknown-group" });
     const through = this.emptyGroup(h.g);
     this.broadcast({ op: "released", g: h.g, throughSeq: through });
@@ -715,10 +719,15 @@ export class MeshRelayRoom {
 
     const signerRow = this.q(`SELECT sign_key, removed FROM roster WHERE dev=?`, signer)[0];
     if (!signerRow) return refuse("not-a-member");
-    // WHY only `remove` may continue from a removed signer (review 2, concurrent removal): the one case the app honours is MUTUAL removal (A removes B while
-    // B removes A, neither citing the other's removal). Everything else from a removed signer stays refused, here, before any signature work.
+    // WHY nothing may continue from a removed signer, `remove` included (white-hat review S1): the old exception for MUTUAL removal rested on the
+    // signer's own claim of what it had seen, which a removed device can simply understate, so it could remove the device that removed it (and with two
+    // devices empty the set and retire the room). The relay cannot tell a genuine simultaneous removal from that; the app decides mutual cases among devices.
+    // Here the first removal to arrive wins and the removed signer's connection is already closed.
     const signerWasRemoved = Number(signerRow.removed) === 1;
-    if (signerWasRemoved && kind !== "remove") return refuse("signer-removed");
+    if (signerWasRemoved) return refuse("signer-removed");
+    // WHY the signer must be THIS connection's authenticated device (S1): the statement is signed by `signer`, but nothing tied it to whoever carried it, so
+    // any member's connection (or a hostile operator) could submit a statement from a device that was not even connected.
+    if (signer !== a.dev) return refuse("signer-not-connection");
     const msg = rosterStatementMessage({ kind, room: a.room, signer, target, targetKey, entry, seen, at: h.at });
     if (!(await verifyEd25519(String(signerRow.sign_key), msg, h.sig))) return refuse("bad-signature");
 
@@ -733,7 +742,6 @@ export class MeshRelayRoom {
     if (Number(tally.n) >= ROSTER_MAX_PER_SIGNER) return refuse("too-many-entries");
     if (Number(tally.h) >= ROSTER_MAX_PER_SIGNER_HOUR) return refuse("roster-rate-limited");
     const first = Number(this.q(`SELECT count(*) n FROM rentries`)[0]!.n) === 0;
-    if (first && signerWasRemoved) return refuse("signer-removed");
     if (first) {
       // WHY a fresh date on the first statement (review 15, idle-erase replay): after an idle erase the room is empty again, and the first
       // statement is accepted on the strength of its signature alone. Without a date check an operator could replay an old captured one.
@@ -749,14 +757,7 @@ export class MeshRelayRoom {
       if (!intro) return refuse("bad-ancestry");
       const visited = this.ancestry(seen);
       if (!visited.has(String(intro.entry))) return refuse("bad-ancestry");
-      if (!signerWasRemoved) {
-        for (const r of this.q(`SELECT id FROM rentries WHERE kind='remove' AND target=?`, signer)) if (visited.has(String(r.id))) return refuse("signer-knew-removal");
-      } else {
-        // Mutual removal: (a) the statement does not cite (directly or through entries the relay knows) the removal that removed its signer, and
-        // (b) its target is the device that signed that removal. Anything else is the removed device acting on the set: refused.
-        const removal = this.q(`SELECT id, signer FROM rentries WHERE kind='remove' AND target=? ORDER BY t DESC LIMIT 1`, signer)[0];
-        if (!removal || visited.has(String(removal.id)) || String(removal.signer) !== target) return refuse("signer-removed");
-      }
+      for (const r of this.q(`SELECT id FROM rentries WHERE kind='remove' AND target=?`, signer)) if (visited.has(String(r.id))) return refuse("signer-knew-removal");
     }
 
     if (kind === "rename") {

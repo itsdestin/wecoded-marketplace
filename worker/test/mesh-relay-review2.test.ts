@@ -146,7 +146,9 @@ describe("N10: a relay object created by older code is upgraded instead of faili
   });
 });
 
-describe("concurrent removal at the relay (mutual removal, default: both removed)", () => {
+// WHY rewritten (white-hat review S1): the relay used to take a removed signer's `remove` aimed at its remover as "mutual removal". A removed device can
+// fake that by understating what it had seen, so the relay now refuses every statement from a removed signer; the app alone decides mutual removals.
+describe("concurrent removal at the relay (a removed signer is never heard again)", () => {
   /** Three devices; returns the relay entry id that introduced each device (its admission), for building `seen` lists. */
   async function trio() {
     const s = await makeSet(["a", "b", "c"]);
@@ -155,14 +157,13 @@ describe("concurrent removal at the relay (mutual removal, default: both removed
   }
   const active = (room: string) => inRoom(room, (r) => (r as any).activeDevices().sort() as string[]);
 
-  it("A removes B; B's concurrent removal of A (not citing A's removal) is accepted and removes A too", async () => {
+  it("A removes B; B's later removal of A (not citing A's removal) is refused and A stays", async () => {
     const { room, devices, conns } = await trio();
     const [a, , c] = conns as [Conn, Conn, Conn];
     expect((await rosterRemove(a, devices[1]!.dev)).h.op).toBe("ok");
     const r = await rosterRemove(c, devices[0]!.dev, { signer: devices[1]! });
-    expect(r.h.op).toBe("ok");
-    expect(await active(room)).toEqual([devices[2]!.dev]);
-    expect((await a.waitClosed()).code).toBe(4003);
+    expect(r.h).toMatchObject({ op: "refused", reason: "signer-removed" });
+    expect(await active(room)).toEqual([devices[0]!.dev, devices[2]!.dev].sort());
   });
   it("a removed signer that DOES cite the removal that removed it is refused", async () => {
     const { room, devices, conns, intro } = await trio();
@@ -193,7 +194,7 @@ describe("concurrent removal at the relay (mutual removal, default: both removed
     const { room, devices, conns } = await trio();
     const [a, , c] = conns as [Conn, Conn, Conn];
     await rosterRemove(a, devices[1]!.dev);
-    expect((await rosterRemove(c, devices[0]!.dev, { signer: devices[1]!, corruptSig: true })).h.reason).toBe("bad-signature");
+    expect((await rosterRemove(c, devices[0]!.dev, { signer: devices[1]!, corruptSig: true })).h.reason).toBe("signer-removed");
     expect((await active(room)).length).toBe(2);
   });
   // The relay's 'first-admitted' variant was REMOVED in the third round (it carried an opinion the app could contradict); see mesh-relay-review3.test.ts.
