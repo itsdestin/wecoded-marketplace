@@ -90,6 +90,16 @@ describe("per-set relay on/off switch", () => {
     expect((await a.call(holdHeader(devices[0]!, "chat:1", 2, undefined, line) as any, bytesOf(10))).h).toMatchObject({ op: "stored", seq: 2 });
   });
 
+  it("the device-list group is ALWAYS held, even with holding off (a removal must reach a sleeping device); chat groups are still refused by name", async () => {
+    const { devices, conns } = await makeSet(["a", "b"]);
+    const [a] = conns as [Conn, Conn];
+    await a.call({ op: "holding", on: false });
+    // control group `roster`: stored while the switch is off
+    expect((await a.call(holdHeader(devices[0]!, "roster", 1) as any, bytesOf(10))).h).toMatchObject({ op: "stored" });
+    // a chat group: refused with the same named answer as before
+    expect((await a.call(holdHeader(devices[0]!, "chat:1", 2, undefined, line) as any, bytesOf(10))).h).toMatchObject({ op: "refused", reason: "relay-off" });
+  });
+
   it("rejects a malformed switch message", async () => {
     const { conns } = await makeSet(["a", "b"]);
     expect((await conns[0]!.call({ op: "holding", on: "no" as any })).h).toMatchObject({ op: "refused", reason: "bad-header" });

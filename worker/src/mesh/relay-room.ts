@@ -472,7 +472,9 @@ export class MeshRelayRoom {
     const idf = this.idOf(h);
     if (this.flood(ws, this.recentHolds, RATE_MAX_HOLDS)) return this.send(ws, { op: "over-limit", ...idf, why: "rate" });
     // WHY a named refusal, never a silent drop: the sender must learn this frame was NOT held so it keeps it and offers it again later.
-    if (!this.holdingOn()) return this.send(ws, { op: "refused", ...idf, reason: "relay-off" });
+    // WHY the device-list group is exempt (owner's decision, 2026-12): its frames are small, already have the relay's own long keep, and a removal of a lost or stolen device must reach a device
+    // that was asleep even when the remover and the super-host are both gone. The switch stops chat lines and everything else; this one group is always held.
+    if (!this.holdingOn() && !(typeof h.g === "string" && isControlGroup(h.g))) return this.send(ws, { op: "refused", ...idf, reason: "relay-off" });
     if (payload.byteLength === 0) return this.send(ws, { op: "refused", ...idf, reason: "empty-frame" });
     if (payload.byteLength > this.limits.maxFrame) return this.send(ws, { op: "over-limit", ...idf, why: "frame" });
     if (!isGroupName(h.g) || !isHex(h.session, SESSION_HEX) || !isCount(h.n) || h.n < 1) return this.send(ws, { op: "refused", ...idf, reason: "bad-header" });
