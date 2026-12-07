@@ -144,9 +144,11 @@ export class MeshRelayRoom {
     // genesis placeholder, which is not a statement and never counts.
     this.q(`CREATE TABLE IF NOT EXISTS rseen(id TEXT NOT NULL, sid TEXT NOT NULL, PRIMARY KEY(id,sid)) WITHOUT ROWID`);
     this.q(`CREATE TABLE IF NOT EXISTS rintro(dev TEXT PRIMARY KEY, entry TEXT NOT NULL) WITHOUT ROWID`);
-    // WHY (a removed device must be able to learn it was removed): the signed statement of each device's removal, exactly as its signer put it. It is handed back ONLY to the removed device itself (after that
-    // device proved its key), so it can check the signature with the keys it already trusts and never has to take the relay's word. Public data only: ids, a time and a signature.
-    this.q(`CREATE TABLE IF NOT EXISTS rremovals(target TEXT PRIMARY KEY, entry TEXT NOT NULL, signer TEXT NOT NULL, seen TEXT NOT NULL, at INTEGER NOT NULL, sig TEXT NOT NULL) WITHOUT ROWID`);
+    // WHY (a removed device must be able to learn it was removed, even when the device that removed it joined after its last visit): every accepted add and remove statement, exactly as its signer put it, in the order
+    // the relay accepted them. Statements are plain signed data (the device list entries themselves are sealed and the relay cannot read them), so a removed device can check, with signatures alone and the keys it
+    // already trusts, that its remover was admitted by a chain of members and then signed its removal. Handed back ONLY to the removed device itself (after it proved its key) and only up to its own removal.
+    // Public data only: ids, public keys, a time and signatures. Adds are at most MAX_KNOWN_KEYS and removals at most that many, so the whole history is small.
+    this.q(`CREATE TABLE IF NOT EXISTS rstmts(seq INTEGER PRIMARY KEY, entry TEXT NOT NULL, kind TEXT NOT NULL, signer TEXT NOT NULL, target TEXT NOT NULL, target_key TEXT, seen TEXT NOT NULL, at INTEGER NOT NULL, sig TEXT NOT NULL)`);
     // Pairing meetings this ROOM has opened (opened only by an authenticated member). The meeting id itself is the key; the
     // meeting object holds the actual pipe. Kept for an hour so the per-room hourly cap can count them.
     this.q(`CREATE TABLE IF NOT EXISTS meets(m TEXT PRIMARY KEY, created INTEGER NOT NULL, expires INTEGER NOT NULL, opener TEXT NOT NULL DEFAULT '') WITHOUT ROWID`);
@@ -416,10 +418,11 @@ export class MeshRelayRoom {
       // device id could learn its membership. Now only someone who can sign with the stored key learns more.
       if (!(await verifyEd25519(String(row.sign_key), msg, sig))) return fail("refused", CLOSE_AUTH_FAILED, "refused");
       if (Number(row.removed) === 1) {
-        // The device proved its key above. It is told the signed removal and NOTHING newer: no later roster statement, no frame, no secret.
-        const rm = this.q(`SELECT entry, signer, seen, at, sig FROM rremovals WHERE target=?`, dev)[0];
-        const removal = rm ? { entry: String(rm.entry), signer: String(rm.signer), seen: JSON.parse(String(rm.seen)) as string[], at: Number(rm.at), sig: String(rm.sig) } : undefined;
-        return fail("removed", CLOSE_DEVICE_REMOVED, "device removed", removal ? { removal } : {});
+        // The device proved its key above. It is told the signed add and remove statements up to and including ITS OWN removal and NOTHING newer: no later statement, no frame, no secret, no usage.
+        const own = this.q(`SELECT seq FROM rstmts WHERE kind='remove' AND target=? ORDER BY seq LIMIT 1`, dev)[0];
+        const rows = own ? this.q(`SELECT kind, signer, target, target_key, entry, seen, at, sig FROM rstmts WHERE seq<=? ORDER BY seq`, Number(own.seq)) : [];
+        const chain = rows.map((r) => ({ kind: String(r.kind), signer: String(r.signer), target: String(r.target), ...(r.target_key ? { targetKey: String(r.target_key) } : {}), entry: String(r.entry), seen: JSON.parse(String(r.seen)) as string[], at: Number(r.at), sig: String(r.sig) }));
+        return fail("removed", CLOSE_DEVICE_REMOVED, "device removed", chain.length > 0 ? { removal: { chain } } : {});
       }
     } else {
       // Unknown device: the only way in is to be the FIRST device of a brand-new, empty set.
@@ -794,6 +797,7 @@ export class MeshRelayRoom {
       this.q(`INSERT INTO roster(dev,sign_key,added_at,removed) VALUES(?,?,?,0)`, target, targetKey, this.now());
       this.q(`INSERT INTO rintro(dev,entry) VALUES(?,?)`, target, entry);
       this.recordEntry(entry, signer, kind, target, seen);
+      this.recordStatement({ kind, signer, target, targetKey, entry, seen, at: h.at, sig: h.sig });
       // The second device lifts the pre-pairing allowance to the full ceiling (T7 abuse protection 1).
       if (this.activeDevices().length >= 2) this.metaSet("paired", 1);
       this.broadcast({ op: "roster-changed", change: "added", dev: target }, { exceptDev: a.dev });
@@ -807,7 +811,7 @@ export class MeshRelayRoom {
       return this.send(ws, { op: "ok", ...idf });
     }
     this.recordEntry(entry, signer, kind, target, seen);
-    this.q(`INSERT OR IGNORE INTO rremovals(target,entry,signer,seen,at,sig) VALUES(?,?,?,?,?,?)`, target, entry, signer, JSON.stringify(seen), h.at, h.sig);
+    this.recordStatement({ kind, signer, target, targetKey: null, entry, seen, at: h.at, sig: h.sig });
     this.q(`UPDATE roster SET removed=1 WHERE dev=?`, target);
     // Its acknowledgements must not count for or against dropping frames any more.
     this.q(`DELETE FROM recv WHERE dev=?`, target);
@@ -837,6 +841,9 @@ export class MeshRelayRoom {
       freed += Number(r.s);
     }
     if (freed) this.metaSet("total_bytes", Math.max(0, this.totalBytes() - freed));
+  }
+  private recordStatement(st: { kind: string; signer: string; target: string; targetKey: string | null; entry: string; seen: string[]; at: unknown; sig: unknown }): void {
+    this.q(`INSERT INTO rstmts(entry,kind,signer,target,target_key,seen,at,sig) VALUES(?,?,?,?,?,?,?,?)`, st.entry, st.kind, st.signer, st.target, st.targetKey, JSON.stringify(st.seen), st.at, st.sig);
   }
   private recordEntry(id: string, signer: string, kind: string, target: string, seen: string[]): void {
     this.q(`INSERT INTO rentries(id,signer,kind,target,t) VALUES(?,?,?,?,?)`, id, signer, kind, target, this.now());

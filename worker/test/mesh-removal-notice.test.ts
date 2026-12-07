@@ -1,62 +1,87 @@
-// A removed device can learn it was removed (design 2.4: "Removing a device locks it out of everything new"). The relay hands the removed device, and only it, the signed
-// statement that removed it, so the device can check the signer's signature with keys it already trusts. It never discloses anything newer than the removal.
+// A removed device can learn it was removed (design 2.4: "Removing a device locks it out of everything new"), even when the device that removed it joined after its last visit. The relay hands the removed
+// device, and only it, the signed add and remove statements up to and including its own removal, so the device can check with signatures alone that its remover was admitted by a chain of members and then
+// signed the removal. It never discloses anything newer than the removal.
 import { describe, expect, it } from "vitest";
 import { Conn, inRoom, makeSet, newDevice, rosterAdd, rosterRemove, rosterRename } from "./mesh-helpers";
 import { rosterStatementMessage, verifyEd25519 } from "../src/mesh/auth";
 
-describe("a removed device is told the signed removal and nothing newer", () => {
-  it("signing in again after its removal answers 'removed' with the signer's statement, which verifies under the signer's key for exactly this device", async () => {
+type St = { kind: string; signer: string; target: string; targetKey?: string; entry: string; seen: string[]; at: number; sig: string };
+const chainOf = (r: { h: any }): St[] => (r.h.removal?.chain ?? []) as St[];
+
+describe("a removed device is told the signed chain up to its own removal and nothing newer", () => {
+  it("signing in again after its removal answers 'removed' with the add and remove statements, the last being its own removal, each verifying under its signer's key", async () => {
     const { devices, conns, room } = await makeSet(["a", "b", "c"]);
-    const [a, b] = conns as [Conn, Conn, Conn];
-    void a;
-    expect((await rosterRemove(b, devices[2]!.dev)).h.op).toBe("ok");
-    const back = await Conn.open(room);
-    const r = await back.auth(devices[2]!);
+    expect((await rosterRemove(conns[1] as Conn, devices[2]!.dev)).h.op).toBe("ok");
+    const r = await (await Conn.open(room)).auth(devices[2]!);
     expect(r.h.r).toBe("removed");
-    const rm = r.h.removal as { entry: string; signer: string; seen: string[]; at: number; sig: string };
-    expect(rm.signer).toBe(devices[1]!.dev);
-    const msg = rosterStatementMessage({ kind: "remove", room, signer: rm.signer, target: devices[2]!.dev, targetKey: null, entry: rm.entry, seen: rm.seen, at: rm.at });
-    expect(await verifyEd25519(devices[1]!.signKey, msg, rm.sig)).toBe(true);
-    // the same bytes under any other key, or for any other device, do not verify
-    expect(await verifyEd25519(devices[0]!.signKey, msg, rm.sig)).toBe(false);
-    const other = rosterStatementMessage({ kind: "remove", room, signer: rm.signer, target: devices[0]!.dev, targetKey: null, entry: rm.entry, seen: rm.seen, at: rm.at });
-    expect(await verifyEd25519(devices[1]!.signKey, other, rm.sig)).toBe(false);
+    const chain = chainOf(r);
+    expect(chain.map((s) => `${s.kind}:${s.target}`)).toEqual([`add:${devices[1]!.dev}`, `add:${devices[2]!.dev}`, `remove:${devices[2]!.dev}`]);
+    const keyOf = new Map(devices.map((d) => [d.dev, d.signKey]));
+    for (const s of chain) {
+      const msg = rosterStatementMessage({ kind: s.kind as "add" | "remove", room, signer: s.signer, target: s.target, targetKey: s.targetKey ?? null, entry: s.entry, seen: s.seen, at: s.at });
+      expect(await verifyEd25519(keyOf.get(s.signer)!, msg, s.sig), `${s.kind} ${s.target}`).toBe(true);
+    }
+    expect(chain[chain.length - 1]!.signer).toBe(devices[1]!.dev);
   });
 
-  it("nothing newer than the removal is disclosed: later renames, additions and removals leave the answer exactly the same five fields, with no device list and no usage", async () => {
-    const { devices, conns, room } = await makeSet(["a", "b", "c"]);
-    const [a, b] = conns as [Conn, Conn, Conn];
+  it("nothing newer than the removal is disclosed: later renames, additions and removals leave the answer exactly the same, with no device list and no usage", async () => {
+    const { devices, conns, room } = await makeSet(["a", "b", "c", "d"]);
+    const [a, b] = conns as [Conn, Conn, Conn, Conn];
     expect((await rosterRemove(b, devices[2]!.dev)).h.op).toBe("ok");
     const first = await (await Conn.open(room)).auth(devices[2]!);
-    // the set moves on
     expect((await rosterRename(a)).h.op).toBe("ok");
-    expect((await rosterAdd(a, await newDevice("d"))).h.op).toBe("ok");
+    expect((await rosterAdd(a, await newDevice("e"))).h.op).toBe("ok");
+    expect((await rosterRemove(a, devices[3]!.dev)).h.op).toBe("ok");
     const later = await (await Conn.open(room)).auth(devices[2]!);
     expect(later.h.removal).toEqual(first.h.removal);
-    expect(Object.keys(later.h.removal as object).sort()).toEqual(["at", "entry", "seen", "sig", "signer"]);
+    expect(chainOf(later).every((s) => s.kind === "add" || s.kind === "remove")).toBe(true);
     expect(later.h.devices).toBeUndefined();
     expect(later.h.usage).toBeUndefined();
-    // a second removal of the same device (idempotent) does not replace the first statement
+    // a second removal of the same device (idempotent) is not a new statement in its chain
     expect((await rosterRemove(a, devices[2]!.dev)).h.op).toBe("ok");
     expect((await (await Conn.open(room)).auth(devices[2]!)).h.removal).toEqual(first.h.removal);
   });
 
-  it("only a device that proves its key learns anything: a stranger, or a wrong signature, gets the one generic answer with no statement", async () => {
+  it("a rename in between is not part of the chain and does not break it", async () => {
+    const { devices, conns, room } = await makeSet(["a", "b", "c"]);
+    expect((await rosterRename(conns[0] as Conn)).h.op).toBe("ok");
+    expect((await rosterRename(conns[1] as Conn)).h.op).toBe("ok");
+    expect((await rosterRemove(conns[1] as Conn, devices[2]!.dev)).h.op).toBe("ok");
+    const chain = chainOf(await (await Conn.open(room)).auth(devices[2]!));
+    expect(chain.map((s) => s.kind)).toEqual(["add", "add", "remove"]);
+  });
+
+  it("a long history is served whole, not cut to a first few: every add and remove accepted up to the removal, in order", async () => {
+    const { devices, conns, room } = await makeSet(["a", "b", "c", "d", "e"]);
+    const [a, b, c] = conns as [Conn, Conn, Conn, Conn, Conn];
+    const extra: Awaited<ReturnType<typeof newDevice>>[] = [];
+    for (let i = 0; i < 4; i++) { const x = await newDevice(`x${i}`); extra.push(x); expect((await rosterAdd(b, x)).h.op).toBe("ok"); }
+    for (let i = 0; i < 4; i++) { const x = await newDevice(`y${i}`); extra.push(x); expect((await rosterAdd(c, x)).h.op).toBe("ok"); }
+    for (const x of extra.slice(0, 3)) expect((await rosterRemove(a, x.dev)).h.op).toBe("ok");
+    expect((await rosterRemove(b, devices[4]!.dev)).h.op).toBe("ok"); // the device under test is removed LAST
+    const chain = chainOf(await (await Conn.open(room)).auth(devices[4]!));
+    expect(chain.length).toBe(4 + 8 + 3 + 1); // 4 adds by a, 8 by b and c, 3 removals, its own
+    expect(chain[chain.length - 1]).toMatchObject({ kind: "remove", target: devices[4]!.dev, signer: devices[1]!.dev });
+    // a device removed EARLY gets only what came before its own removal
+    const early = chainOf(await (await Conn.open(room)).auth(extra[0]!));
+    expect(early[early.length - 1]).toMatchObject({ kind: "remove", target: extra[0]!.dev });
+    expect(early.length).toBe(4 + 8 + 1); // every add accepted before its removal (4 + 8) and its removal; the two removals after it are not served
+  });
+
+  it("only a device that proves its key learns anything: a wrong signature, or a stranger, gets the one generic answer with no chain", async () => {
     const { devices, conns, room } = await makeSet(["a", "b", "c"]);
     expect((await rosterRemove(conns[1] as Conn, devices[2]!.dev)).h.op).toBe("ok");
-    const wrong = await Conn.open(room);
-    const r1 = await wrong.auth(devices[2]!, { corruptSig: true });
+    const r1 = await (await Conn.open(room)).auth(devices[2]!, { corruptSig: true });
     expect(r1.h.r).toBe("refused");
     expect(r1.h.removal).toBeUndefined();
-    const stranger = await Conn.open(room);
-    const r2 = await stranger.auth(await newDevice("x"));
+    const r2 = await (await Conn.open(room)).auth(await newDevice("x"));
     expect(r2.h.removal).toBeUndefined();
   });
 
-  it("a device removed before the relay kept statements simply gets no statement (the app then relies on its other signals)", async () => {
+  it("a device removed before the relay kept statements simply gets no chain (the app then relies on its other signals)", async () => {
     const { devices, conns, room } = await makeSet(["a", "b", "c"]);
     expect((await rosterRemove(conns[1] as Conn, devices[2]!.dev)).h.op).toBe("ok");
-    await inRoom(room, (r) => { (r as any).q(`DELETE FROM rremovals`); });
+    await inRoom(room, (r) => { (r as any).q(`DELETE FROM rstmts`); });
     const r = await (await Conn.open(room)).auth(devices[2]!);
     expect(r.h.r).toBe("removed");
     expect(r.h.removal).toBeUndefined();
