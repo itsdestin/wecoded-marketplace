@@ -4,9 +4,11 @@
 import { describe, expect, it } from "vitest";
 import { Conn, inRoom, makeSet, newDevice, rosterAdd, rosterRemove, rosterRename } from "./mesh-helpers";
 import { rosterStatementMessage, verifyEd25519 } from "../src/mesh/auth";
+import { packMessage, unpackMessage } from "../src/mesh/protocol";
+import fixture from "./mesh-removal-refusal.fixture.json";
 
 type St = { kind: string; signer: string; target: string; targetKey?: string; entry: string; seen: string[]; at: number; sig: string };
-const chainOf = (r: { h: any }): St[] => (r.h.removal?.chain ?? []) as St[];
+const chainOf = (r: { h: any; payload: Uint8Array }): St[] => (r.h.removal === true ? (JSON.parse(new TextDecoder().decode(r.payload)).chain as St[]) : []);
 
 describe("a removed device is told the signed chain up to its own removal and nothing newer", () => {
   it("signing in again after its removal answers 'removed' with the add and remove statements, the last being its own removal, each verifying under its signer's key", async () => {
@@ -33,13 +35,13 @@ describe("a removed device is told the signed chain up to its own removal and no
     expect((await rosterAdd(a, await newDevice("e"))).h.op).toBe("ok");
     expect((await rosterRemove(a, devices[3]!.dev)).h.op).toBe("ok");
     const later = await (await Conn.open(room)).auth(devices[2]!);
-    expect(later.h.removal).toEqual(first.h.removal);
+    expect(chainOf(later)).toEqual(chainOf(first));
     expect(chainOf(later).every((s) => s.kind === "add" || s.kind === "remove")).toBe(true);
     expect(later.h.devices).toBeUndefined();
     expect(later.h.usage).toBeUndefined();
     // a second removal of the same device (idempotent) is not a new statement in its chain
     expect((await rosterRemove(a, devices[2]!.dev)).h.op).toBe("ok");
-    expect((await (await Conn.open(room)).auth(devices[2]!)).h.removal).toEqual(first.h.removal);
+    expect(chainOf(await (await Conn.open(room)).auth(devices[2]!))).toEqual(chainOf(first));
   });
 
   it("a rename in between is not part of the chain and does not break it", async () => {
@@ -85,5 +87,23 @@ describe("a removed device is told the signed chain up to its own removal and no
     const r = await (await Conn.open(room)).auth(devices[2]!);
     expect(r.h.r).toBe("removed");
     expect(r.h.removal).toBeUndefined();
+  });
+
+  it("the refusal the real relay produces has the SAME shape as the shared fixture the app's test decodes (header `removal: true`, the chain as JSON in the payload): a change on one side only fails on both", async () => {
+    const { devices, conns, room } = await makeSet(["a", "b", "c"]);
+    expect((await rosterRemove(conns[1] as Conn, devices[2]!.dev)).h.op).toBe("ok");
+    const r = await (await Conn.open(room)).auth(devices[2]!);
+    const live = unpackMessage(packMessage(r.h, r.payload));
+    if (typeof process !== "undefined" && process.env?.PRINT_REFUSAL_FIXTURE) console.log("FIXTURE", Array.from(new Uint8Array(packMessage(r.h, r.payload))).map((b) => b.toString(16).padStart(2, "0")).join(""));
+    const fx = unpackMessage(new Uint8Array(fixture.messageHex.match(/../g)!.map((x) => parseInt(x, 16))).buffer);
+    if (!live.ok || !fx.ok) throw new Error("could not decode");
+    const shape = (h: any) => ({ op: h.op, r: h.r, removal: h.removal, keys: Object.keys(h).filter((k) => k !== "id").sort() });
+    expect(shape(live.header)).toEqual(shape(fx.header));
+    expect(shape(live.header).removal).toBe(true); // never an object in the header (a header is capped at 8 KiB)
+    const liveChain = JSON.parse(new TextDecoder().decode(live.payload)).chain as St[];
+    const fxChain = JSON.parse(new TextDecoder().decode(fx.payload)).chain as St[];
+    const kinds = (c: St[]) => c.map((s) => `${s.kind}:${Object.keys(s).sort().join(",")}`);
+    expect(kinds(liveChain)).toEqual(kinds(fxChain));
+    // (to renew the fixture after a deliberate protocol change: print the live message and replace messageHex in both repos)
   });
 });

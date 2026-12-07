@@ -220,7 +220,7 @@ export type MeshClientMessage =
 // Relay to client.
 export type MeshServerMessage =
   | { op: "challenge"; aud: string; nonce: string; v: number; min: number }
-  | { op: "auth-result"; r: "ok" | "not-on-roster" | "bad-signature" | "stale-challenge" | "bad-request" | "removed" | "rate-limited"; created?: boolean; usage?: MeshUsage; devices?: string[]; id?: string; /** Only with r "removed", only to the removed device: the signed add and remove statements up to and including the one that removed it (signatures checkable with keys the device already holds). */ removal?: MeshRemovalChain }
+  | { op: "auth-result"; r: "ok" | "not-on-roster" | "bad-signature" | "stale-challenge" | "bad-request" | "removed" | "rate-limited"; created?: boolean; usage?: MeshUsage; devices?: string[]; id?: string; /** Only with r "removed", only to the removed device: true when the message's PAYLOAD is a JSON MeshRemovalChain, the signed add and remove statements up to and including the one that removed it (signatures checkable with keys the device already holds). In the payload because a header is capped at 8 KiB. */ removal?: true }
   | { op: "version-refused"; min: number; max: number }
   | { op: "stored"; id?: string; g: string; seq: number; fill: MeshFill }
   | { op: "duplicate"; id?: string; g: string; n: number }

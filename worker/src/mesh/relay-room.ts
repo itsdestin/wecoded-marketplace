@@ -388,8 +388,8 @@ export class MeshRelayRoom {
 
   // ---------------------------------------------------------------- authentication (T5 C9)
   private async handleAuth(ws: WebSocket, a: Att, h: Record<string, unknown>): Promise<void> {
-    const fail = (r: string, code: number, why: string, extra: object = {}) => {
-      this.send(ws, { op: "auth-result", r, ...extra, ...this.idOf(h) });
+    const fail = (r: string, code: number, why: string, extra: object = {}, payload?: Uint8Array) => {
+      this.send(ws, { op: "auth-result", r, ...extra, ...this.idOf(h) }, payload);
       this.close(ws, code, why);
     };
     // Version first: a too-old or too-new client gets the clear "update" answer, whatever else is wrong.
@@ -422,7 +422,8 @@ export class MeshRelayRoom {
         const own = this.q(`SELECT seq FROM rstmts WHERE kind='remove' AND target=? ORDER BY seq LIMIT 1`, dev)[0];
         const rows = own ? this.q(`SELECT kind, signer, target, target_key, entry, seen, at, sig FROM rstmts WHERE seq<=? ORDER BY seq`, Number(own.seq)) : [];
         const chain = rows.map((r) => ({ kind: String(r.kind), signer: String(r.signer), target: String(r.target), ...(r.target_key ? { targetKey: String(r.target_key) } : {}), entry: String(r.entry), seen: JSON.parse(String(r.seen)) as string[], at: Number(r.at), sig: String(r.sig) }));
-        return fail("removed", CLOSE_DEVICE_REMOVED, "device removed", chain.length > 0 ? { removal: { chain } } : {});
+        // WHY in the payload: a header is capped at 8 KiB and a long history of statements would not fit; the payload is the chain as JSON
+        return fail("removed", CLOSE_DEVICE_REMOVED, "device removed", chain.length > 0 ? { removal: true } : {}, chain.length > 0 ? new TextEncoder().encode(JSON.stringify({ chain })) : undefined);
       }
     } else {
       // Unknown device: the only way in is to be the FIRST device of a brand-new, empty set.
