@@ -144,6 +144,9 @@ export class MeshRelayRoom {
     // genesis placeholder, which is not a statement and never counts.
     this.q(`CREATE TABLE IF NOT EXISTS rseen(id TEXT NOT NULL, sid TEXT NOT NULL, PRIMARY KEY(id,sid)) WITHOUT ROWID`);
     this.q(`CREATE TABLE IF NOT EXISTS rintro(dev TEXT PRIMARY KEY, entry TEXT NOT NULL) WITHOUT ROWID`);
+    // WHY (a removed device must be able to learn it was removed): the signed statement of each device's removal, exactly as its signer put it. It is handed back ONLY to the removed device itself (after that
+    // device proved its key), so it can check the signature with the keys it already trusts and never has to take the relay's word. Public data only: ids, a time and a signature.
+    this.q(`CREATE TABLE IF NOT EXISTS rremovals(target TEXT PRIMARY KEY, entry TEXT NOT NULL, signer TEXT NOT NULL, seen TEXT NOT NULL, at INTEGER NOT NULL, sig TEXT NOT NULL) WITHOUT ROWID`);
     // Pairing meetings this ROOM has opened (opened only by an authenticated member). The meeting id itself is the key; the
     // meeting object holds the actual pipe. Kept for an hour so the per-room hourly cap can count them.
     this.q(`CREATE TABLE IF NOT EXISTS meets(m TEXT PRIMARY KEY, created INTEGER NOT NULL, expires INTEGER NOT NULL, opener TEXT NOT NULL DEFAULT '') WITHOUT ROWID`);
@@ -383,8 +386,8 @@ export class MeshRelayRoom {
 
   // ---------------------------------------------------------------- authentication (T5 C9)
   private async handleAuth(ws: WebSocket, a: Att, h: Record<string, unknown>): Promise<void> {
-    const fail = (r: string, code: number, why: string) => {
-      this.send(ws, { op: "auth-result", r, ...this.idOf(h) });
+    const fail = (r: string, code: number, why: string, extra: object = {}) => {
+      this.send(ws, { op: "auth-result", r, ...extra, ...this.idOf(h) });
       this.close(ws, code, why);
     };
     // Version first: a too-old or too-new client gets the clear "update" answer, whatever else is wrong.
@@ -412,7 +415,12 @@ export class MeshRelayRoom {
       // and told "bad signature" (device is on the roster) apart from "not on the roster", so a stranger who knew a
       // device id could learn its membership. Now only someone who can sign with the stored key learns more.
       if (!(await verifyEd25519(String(row.sign_key), msg, sig))) return fail("refused", CLOSE_AUTH_FAILED, "refused");
-      if (Number(row.removed) === 1) return fail("removed", CLOSE_DEVICE_REMOVED, "device removed");
+      if (Number(row.removed) === 1) {
+        // The device proved its key above. It is told the signed removal and NOTHING newer: no later roster statement, no frame, no secret.
+        const rm = this.q(`SELECT entry, signer, seen, at, sig FROM rremovals WHERE target=?`, dev)[0];
+        const removal = rm ? { entry: String(rm.entry), signer: String(rm.signer), seen: JSON.parse(String(rm.seen)) as string[], at: Number(rm.at), sig: String(rm.sig) } : undefined;
+        return fail("removed", CLOSE_DEVICE_REMOVED, "device removed", removal ? { removal } : {});
+      }
     } else {
       // Unknown device: the only way in is to be the FIRST device of a brand-new, empty set.
       if (this.activeDevices().length > 0 || this.rosterRowCount() > 0) return fail("refused", CLOSE_AUTH_FAILED, "refused");
@@ -799,6 +807,7 @@ export class MeshRelayRoom {
       return this.send(ws, { op: "ok", ...idf });
     }
     this.recordEntry(entry, signer, kind, target, seen);
+    this.q(`INSERT OR IGNORE INTO rremovals(target,entry,signer,seen,at,sig) VALUES(?,?,?,?,?,?)`, target, entry, signer, JSON.stringify(seen), h.at, h.sig);
     this.q(`UPDATE roster SET removed=1 WHERE dev=?`, target);
     // Its acknowledgements must not count for or against dropping frames any more.
     this.q(`DELETE FROM recv WHERE dev=?`, target);
