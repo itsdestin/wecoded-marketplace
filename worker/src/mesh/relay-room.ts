@@ -1037,7 +1037,7 @@ export class MeshRelayRoom {
       this.close(ws, CLOSE_MEET_ENDED, why);
     }
     await this.wipeEmpty();
-    meshLog("meet-ended", null);
+    meshLog(`meet-ended why=${why}`, null); // WHY the reason (a fixed word, never an id or ticket): "the meeting ended" alone could not tell an expiry from a close or a size limit when pairing failed on a real run
   }
   /** Storage and alarm gone, tables rebuilt only if something asks again (ensureInit). */
   private async wipeEmpty(): Promise<void> {
