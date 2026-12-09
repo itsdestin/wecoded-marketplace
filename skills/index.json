@@ -294,53 +294,6 @@
       }
     },
     {
-      "id": "youcoded-core",
-      "type": "plugin",
-      "displayName": "YouCoded Core",
-      "description": "Foundation toolkit — safety hooks, commands, sync infrastructure, diagnostics",
-      "category": "productivity",
-      "author": "@destin",
-      "tags": [
-        "productivity",
-        "automation",
-        "plugin"
-      ],
-      "version": "1.0.1",
-      "publishedAt": "2026-04-21T00:00:00Z",
-      "sourceMarketplace": "youcoded",
-      "sourceType": "url",
-      "sourceRef": "https://github.com/itsdestin/youcoded-core.git",
-      "repoUrl": "https://github.com/itsdestin/youcoded-core",
-      "tagline": "Bundled plugin — hooks and setup skills. Being deprecated.",
-      "longDescription": "`youcoded-core` is a bundled YouCoded plugin that ships with the app. It contributes a small number of safety hooks (write-guard, worktree-guard), a session-start hook, and two first-run helper skills (`setup-wizard`, `remote-setup`). It's auto-installed at `~/.claude/plugins/youcoded-core/` so most users never touch it directly.\n\n**Heads up — this plugin is being deprecated.** `write-guard` is moving into the app natively, the remaining helpers are being folded in or retired, and the repo will eventually be archived. Existing installs keep working; new capabilities are landing in the app itself or in dedicated marketplace plugins (`youcoded-encyclopedia`, `youcoded-inbox`, `wecoded-themes-plugin`, etc.) rather than here.",
-      "lifeArea": [
-        "work"
-      ],
-      "audience": "developer",
-      "components": {
-        "skills": [
-          "remote-setup",
-          "setup-wizard"
-        ],
-        "hooks": [
-          "session-start",
-          "statusline",
-          "tool-router",
-          "worktree-guard",
-          "write-guard"
-        ],
-        "commands": [
-          "diagnose",
-          "health",
-          "update"
-        ],
-        "agents": [],
-        "mcpServers": [],
-        "hasHooksManifest": true,
-        "hasMcpConfig": false
-      }
-    },
-    {
       "id": "youcoded-encyclopedia",
       "type": "plugin",
       "displayName": "Encyclopedia",
