@@ -86,4 +86,31 @@ describe("DELETE /admin/ratings/:user_id/:plugin_id", () => {
     const reportRow = await env.DB.prepare("SELECT resolution FROM reports WHERE id='r1'").first<{ resolution: string | null }>();
     expect(reportRow?.resolution).toBe("hidden");
   });
+
+  it("resolves reports even when the rating was already deleted", async () => {
+    const admin = await createTestAccount({ githubId: "424242", login: "admin" });
+    const token = await issueTestSession(admin);
+    const now = Math.floor(Date.now() / 1000);
+    await env.DB.prepare(
+      `INSERT INTO reports (id, rating_user_id, rating_plugin_id, reporter_user_id, created_at)
+       VALUES ('r2', ?, 'gone', ?, ?)`
+    ).bind(BADACTOR, admin.userId, now).run();
+    const res = await SELF.fetch(`https://test.local/admin/ratings/${BADACTOR}/gone`, {
+      method: "DELETE",
+      headers: { Authorization: `Bearer ${token}` },
+    });
+    expect(res.status).toBe(200);
+    const r = await env.DB.prepare("SELECT resolved_at FROM reports WHERE id='r2'").first<{ resolved_at: number | null }>();
+    expect(r?.resolved_at).not.toBeNull();
+  });
+
+  it("still 404s when there is neither a rating nor an open report", async () => {
+    const admin = await createTestAccount({ githubId: "424242", login: "admin" });
+    const token = await issueTestSession(admin);
+    const res = await SELF.fetch(`https://test.local/admin/ratings/${BADACTOR}/none`, {
+      method: "DELETE",
+      headers: { Authorization: `Bearer ${token}` },
+    });
+    expect(res.status).toBe(404);
+  });
 });
