@@ -97,7 +97,7 @@ async function handleHeartbeat(c: any) {
   if (!(await checkRateLimit(`app-heartbeat-day:${ip}`, 300, 86400))) {
     throw tooMany("too many requests");
   }
-  const body = (await c.req.json().catch(() => ({}))) as AppEventBody;
+  const body = ((await c.req.json().catch(() => ({}))) ?? {}) as AppEventBody; // WHY: body `null` parses fine but crashed field reads (500); treat like junk
   const parsed = parseBody(body);
 
   // Legacy installId-only payload: 200 OK, no AE write. Lets old clients
@@ -133,7 +133,7 @@ const MILESTONE_RE = /^(first_open|setup_done|first_message|setup_failed_[a-z]{1
 
 async function handleMilestone(c: any) {
   if (!(await allowAppEvent(c, "milestone"))) throw tooMany("too many requests");
-  const body = (await c.req.json().catch(() => ({}))) as AppEventBody;
+  const body = ((await c.req.json().catch(() => ({}))) ?? {}) as AppEventBody; // WHY: body `null` parses fine but crashed field reads (500); treat like junk
   const parsed = parseBody(body);
   const milestone = typeof body.milestone === "string" ? body.milestone : "";
   if (parsed.deviceIdHash === null || !MILESTONE_RE.test(milestone)) throw badRequest("invalid request");
@@ -155,7 +155,7 @@ async function handleMilestone(c: any) {
 // U-6). It carries NO device hash — the person just asked not to be identified.
 async function handleOptOut(c: any) {
   if (!(await allowAppEvent(c, "opt-out"))) throw tooMany("too many requests");
-  const body = (await c.req.json().catch(() => ({}))) as AppEventBody;
+  const body = ((await c.req.json().catch(() => ({}))) ?? {}) as AppEventBody; // WHY: body `null` parses fine but crashed field reads (500); treat like junk
   const appVersion = typeof body.appVersion === "string" ? body.appVersion : "";
   const platform = typeof body.platform === "string" ? body.platform : "";
   const os = typeof body.os === "string" ? body.os : "";
