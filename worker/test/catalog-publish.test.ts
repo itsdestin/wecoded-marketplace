@@ -30,13 +30,19 @@ describe("the catalog is served from a pre-built object", () => {
     expect(body.entries.map((e) => e.id)).toEqual(["a"]);
   });
 
-  it("a catalog edited since the last publish is built from D1, not served stale under the new ETag", async () => {
+  it("a catalog edited since the last publish is served from the stored object under that object's own ETag", async () => {
     await post("/admin/catalog/upsert", { source: "docker", run_id: "r1", entries: [entry("a")] });
     await post("/admin/catalog/finish", { source: "docker", run_id: "r1", retire: [] });
+    const publishedEtag = (await SELF.fetch("https://test.local/catalog")).headers.get("ETag");
     // Mid-run: another batch bumps the version but no finish has republished yet.
     await post("/admin/catalog/upsert", { source: "docker", run_id: "r2", entries: [entry("b")] });
-    const body = await (await SELF.fetch("https://test.local/catalog")).json<{ entries: Array<{ id: string }> }>();
-    expect(body.entries.map((e) => e.id).sort()).toEqual(["a", "b"]);
+    // Rows wiped: a D1 rebuild would now return nothing, so a body with "a" proves the KV copy served.
+    await env.DB.prepare("DELETE FROM catalog_items").run();
+    const res = await SELF.fetch("https://test.local/catalog");
+    const body = await res.json<{ entries: Array<{ id: string }> }>();
+    expect(body.entries.map((e) => e.id)).toEqual(["a"]);
+    // Never the new version's ETag on the old body.
+    expect(res.headers.get("ETag")).toBe(publishedEtag);
   });
 
   it("a run that changed nothing does not republish", async () => {
