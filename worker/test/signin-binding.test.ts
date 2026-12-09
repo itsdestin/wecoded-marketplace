@@ -129,6 +129,9 @@ describe("sign-in start: per-network cap", () => {
     expect(await ipBucket("s", "2001:db8::1", now)).toBe(await ipBucket("s", "2001:0db8:0:0:5:6:7:8", now));
     expect(await ipBucket("s", "2001:db8::1", now)).not.toBe(await ipBucket("s", "2001:db8:0:1::1", now));
     expect(await ipBucket("s", "203.0.113.7", now)).not.toBe(await ipBucket("s", "203.0.113.7", now + 86400));
+    // Mapped IPv4 callers must not all share one bucket, and must match their plain IPv4 form.
+    expect(await ipBucket("s", "::ffff:203.0.113.7", now)).not.toBe(await ipBucket("s", "::ffff:203.0.113.8", now));
+    expect(await ipBucket("s", "::ffff:203.0.113.7", now)).toBe(await ipBucket("s", "203.0.113.7", now));
   });
 });
 
