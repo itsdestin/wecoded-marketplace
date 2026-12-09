@@ -35,6 +35,27 @@ async function befriend(aId: string, bId: string) {
 }
 
 describe("PresenceRoom", () => {
+  it("stops relaying challenges after an unfriend even if the invalidate poke never arrived", async () => {
+    const a = await createTestAccount({ handle: `ta${Date.now() % 100000}` });
+    const b = await createTestAccount({ handle: `tb${Date.now() % 100000}` });
+    await befriend(a.userId, b.userId);
+    const wsA = await connect(await issueTestSession(a));
+    await nextMessage(wsA, "presence");
+    const wsB = await connect(await issueTestSession(b));
+    await nextMessage(wsB, "presence");
+    // Warm A's friend cache with a successful challenge.
+    const first = nextMessage(wsB, "challenge");
+    wsA.send(JSON.stringify({ type: "challenge", target: b.userId, gameType: "connect-four", code: "TTL001" }));
+    await first;
+    // Unfriend directly in D1 with NO poke (simulates a failed poke).
+    await env.DB.prepare("DELETE FROM friendships").run();
+    await sleep(600);
+    const failed = nextMessage(wsA, "challenge-failed");
+    wsA.send(JSON.stringify({ type: "challenge", target: b.userId, gameType: "connect-four", code: "TTL002" }));
+    await failed;
+  });
+
+
   it("rejects unauthenticated upgrades", async () => {
     const res = await SELF.fetch("https://test.local/social/presence", { headers: { Upgrade: "websocket" } });
     expect(res.status).toBe(401);

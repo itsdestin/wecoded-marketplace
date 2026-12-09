@@ -112,6 +112,10 @@ const GAME_MSG_WINDOW_MS = 5 * 60 * 1000;
 
 export class PresenceRoom {
   private friendCache = new Map<string, Set<string>>();
+  // WHY: when the /invalidate poke fails (best-effort), the cache would otherwise stay
+  // stale until the room is evicted, so an unfriended/blocked user could keep challenging.
+  // Entries now expire, which bounds that window.
+  private friendCachedAt = new Map<string, number>();
   // WHY in memory rather than the Cache-API helper (checkRateLimit) the HTTP routes use:
   // that helper does a storage round trip per call, which would itself be the slowdown we
   // are preventing. A counter in memory costs nothing. It resets if the room is evicted,
@@ -144,6 +148,12 @@ export class PresenceRoom {
     this.state.setWebSocketAutoResponse(
       new WebSocketRequestResponsePair(JSON.stringify({ type: "ping" }), JSON.stringify({ type: "pong" })),
     );
+  }
+
+  private friendTtlMs(): number {
+    // Env override exists for tests ([env.test.vars]); production omits it.
+    const n = Number(this.env.PRESENCE_FRIEND_TTL_MS);
+    return Number.isFinite(n) && n > 0 ? n : 30_000;
   }
 
   private staleMs(): number {
@@ -193,6 +203,7 @@ export class PresenceRoom {
       const { user_ids } = (await request.json()) as { user_ids: string[] };
       for (const id of user_ids) {
         this.friendCache.delete(id);
+        this.friendCachedAt.delete(id);
         if (this.socketsFor(id).length > 0) {
           await this.sendSnapshot(id);
         }
@@ -620,9 +631,11 @@ export class PresenceRoom {
 
   private async friendsOf(userId: string): Promise<Set<string>> {
     let cached = this.friendCache.get(userId);
-    if (!cached) {
+    const age = Date.now() - (this.friendCachedAt.get(userId) ?? 0);
+    if (!cached || age > this.friendTtlMs()) {
       cached = new Set(await loadFriendIds(this.env.DB, userId));
       this.friendCache.set(userId, cached);
+      this.friendCachedAt.set(userId, Date.now());
     }
     return cached;
   }
