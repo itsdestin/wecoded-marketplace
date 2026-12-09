@@ -168,11 +168,14 @@ catalogRoutes.post("/admin/catalog/upsert", requireIngestToken, async (c) => {
   // Read the stored JSON for this batch's ids up front — one query per 100 ids (the D1
   // parameter cap), not one per row — because the merge AND the write-skip both need it.
   const stored = new Map<string, string>();
+  // WHY: retiring only flips the `deprecated` column, never the JSON, so the JSON alone
+  // cannot tell us a row is retired. Track which stored rows are retired separately.
+  const retiredIds = new Set<string>();
   for (const ids of chunks(body.entries.map((e) => e.id as string), IN_CHUNK)) {
     const { results } = await c.env.DB
-      .prepare(`SELECT id, entry_json FROM catalog_items WHERE id IN (${ids.map(() => "?").join(",")})`)
-      .bind(...ids).all<{ id: string; entry_json: string }>();
-    for (const r of results) stored.set(r.id, r.entry_json);
+      .prepare(`SELECT id, entry_json, deprecated FROM catalog_items WHERE id IN (${ids.map(() => "?").join(",")})`)
+      .bind(...ids).all<{ id: string; entry_json: string; deprecated: number }>();
+    for (const r of results) { stored.set(r.id, r.entry_json); if (r.deprecated) retiredIds.add(r.id); }
   }
 
   const stmt = c.env.DB.prepare(
@@ -192,7 +195,9 @@ catalogRoutes.post("/admin/catalog/upsert", requireIngestToken, async (c) => {
     // what keeps an hourly job that re-sends ~1,200 Docker/copilot rows inside D1's
     // 100,000 row-writes/day. A row that was retired and has reappeared always differs
     // (deprecated flips), so revival still writes.
-    if (json === stored.get(raw.id as string)) { unchanged++; continue; }
+    // WHY: that flip lives only in the column, not the JSON, so a revived row has identical
+    // JSON. Never skip while the stored row is retired, or it stays hidden forever.
+    if (json === stored.get(raw.id as string) && !retiredIds.has(raw.id as string)) { unchanged++; continue; }
     // scan_rules comes off the MERGED entry, so a run that kept a stored verdict also
     // keeps the rule version that produced it.
     batch.push(stmt.bind(e.id, body.source, e.catalog!.itemType, e.catalog!.partOf?.id ?? null, e.deprecated ? 1 : 0,
@@ -234,7 +239,7 @@ catalogRoutes.post("/admin/catalog/finish", requireIngestToken, async (c) => {
 
   // Retire the listed ids — of THIS source only, so a mistaken id can never reach across.
   // Rows keep their JSON so a listing that vanished upstream can be revived by a later
-  // upsert (deprecated flips back to 0, which the write-skip sees as a change).
+  // upsert (the upsert write-skip never skips a retired row, so the write flips deprecated back to 0).
   let retired = 0;
   for (const part of chunks(ids, IN_CHUNK)) {
     const r = await c.env.DB
