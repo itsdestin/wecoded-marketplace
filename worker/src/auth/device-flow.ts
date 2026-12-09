@@ -49,7 +49,11 @@ function ipv6Prefix64(ip: string): string {
 export async function ipBucket(secret: string, ip: string, nowSec: number): Promise<string> {
   const day = Math.floor(nowSec / 86400);
   let who = ip;
-  if (ip.includes(":")) who = ipv6Prefix64(ip);
+  // WHY: an IPv4 caller shown in mapped form (::ffff:1.2.3.4) has all-zero first four groups,
+  // so every such caller would share one bucket and lock each other out. Use the IPv4 itself.
+  const mapped = ip.match(/^::ffff:(\d+\.\d+\.\d+\.\d+)$/i);
+  if (mapped) who = mapped[1] as string;
+  else if (ip.includes(":")) who = ipv6Prefix64(ip);
   return (await sha256Hex(`signin-bucket|${secret}|${day}|${who}`)).slice(0, 24);
 }
 
