@@ -68,6 +68,19 @@ describe("catalog ingest routes", () => {
     expect(run!.finished_at).toBeGreaterThan(0);
   });
 
+  it("a retired listing that comes back upstream is put back on sale", async () => {
+    // WHY: the revived entry serialises to the same JSON as the stored one; the write-skip
+    // used to drop it, leaving deprecated = 1 forever.
+    await post("/admin/catalog/upsert", { source: "docker", run_id: "r1", entries: [entry("docker-a"), entry("docker-b")] });
+    await post("/admin/catalog/finish", { source: "docker", run_id: "r1", retire: ["docker-b"] });
+    const v = await version();
+    const res = await post("/admin/catalog/upsert", { source: "docker", run_id: "r2", entries: [entry("docker-a"), entry("docker-b")] });
+    expect(await res.json()).toEqual({ ok: true, upserted: 1, unchanged: 1 });
+    const dep = (await env.DB.prepare("SELECT deprecated FROM catalog_items WHERE id = 'docker-b'").first<{ deprecated: number }>())!.deprecated;
+    expect(dep).toBe(0);
+    expect(await version()).toBeGreaterThan(v);
+  });
+
   it("finish never touches another source's rows, even if named", async () => {
     await post("/admin/catalog/upsert", { source: "docker", run_id: "r1", entries: [entry("docker-a")] });
     await post("/admin/catalog/upsert", { source: "wecoded", run_id: "r1", entries: [entry("w1")] });
