@@ -124,6 +124,10 @@ describe("sign-in start: per-network cap", () => {
   it("groups IPv6 callers by /64 and changes day to day", async () => {
     const now = 1_800_000_000;
     expect(await ipBucket("s", "2001:db8:1:2:aaaa::1", now)).toBe(await ipBucket("s", "2001:db8:1:2:bbbb::9", now));
+    // Short form where "::" falls inside the first four groups (same /64 2001:db8:0:0::/64).
+    expect(await ipBucket("s", "2001:db8::aaaa:1", now)).toBe(await ipBucket("s", "2001:db8::bbbb:2", now));
+    expect(await ipBucket("s", "2001:db8::1", now)).toBe(await ipBucket("s", "2001:0db8:0:0:5:6:7:8", now));
+    expect(await ipBucket("s", "2001:db8::1", now)).not.toBe(await ipBucket("s", "2001:db8:0:1::1", now));
     expect(await ipBucket("s", "203.0.113.7", now)).not.toBe(await ipBucket("s", "203.0.113.7", now + 86400));
   });
 });
