@@ -87,7 +87,7 @@ export function buildHandleClaimBatch(
 
 accountRoutes.patch("/auth/profile", requireAuth, async (c) => {
   const body = await parseJsonBody<{ display_name?: string }>(c);
-  const name = body.display_name?.trim();
+  const name = typeof body.display_name === "string" ? body.display_name.trim() : undefined; // WHY: non-string values gave a 500 (TypeError); now they hit the 400 below;
   if (!name || name.length > 60) throw badRequest("display_name must be 1-60 characters");
   await c.env.DB.prepare("UPDATE users SET display_name = ? WHERE id = ?")
     .bind(name, c.get("userId")).run();
@@ -96,7 +96,7 @@ accountRoutes.patch("/auth/profile", requireAuth, async (c) => {
 
 accountRoutes.put("/auth/handle", requireAuth, async (c) => {
   const body = await parseJsonBody<{ handle?: string }>(c);
-  const handle = body.handle?.trim().toLowerCase();
+  const handle = typeof body.handle === "string" ? body.handle.trim().toLowerCase() : undefined; // WHY: non-string values gave a 500; now a 400;
   if (!handle || !HANDLE_RE.test(handle)) throw badRequest("handle must be 3-30 chars: a-z 0-9 -");
   if (RESERVED_HANDLES.has(handle)) throw badRequest("that handle is reserved");
   const userId = c.get("userId");

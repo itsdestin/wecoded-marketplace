@@ -68,3 +68,31 @@ describe("malformed JSON bodies", () => {
     expect(await res.text()).toBe("request body must be valid JSON");
   });
 });
+
+describe("wrong-typed JSON bodies", () => {
+  async function authed(path: string, method: string, body: string) {
+    const acct = await createTestAccount();
+    const token = await issueTestSession(acct);
+    return SELF.fetch(`https://test.local${path}`, {
+      method,
+      headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" },
+      body,
+    });
+  }
+  it("400 for non-string/null on profile and handle", async () => {
+    for (const b of ['{"display_name":5}', "null"]) expect((await authed("/auth/profile", "PATCH", b)).status).toBe(400);
+    for (const b of ['{"handle":123}', "null"]) expect((await authed("/auth/handle", "PUT", b)).status).toBe(400);
+  });
+  it("400 for null / object device_code on poll", async () => {
+    for (const b of ["null", '{"device_code":{"a":1}}']) {
+      const res = await SELF.fetch("https://test.local/auth/github/poll", { method: "POST", headers: { "Content-Type": "application/json" }, body: b });
+      expect(res.status).toBe(400);
+    }
+  });
+  it("app event routes do not 500 on a null body", async () => {
+    for (const p of ["/app/heartbeat", "/app/milestone", "/app/opt-out"]) {
+      const res = await SELF.fetch(`https://test.local${p}`, { method: "POST", headers: { "Content-Type": "application/json" }, body: "null" });
+      expect(res.status).toBeLessThan(500);
+    }
+  });
+});
