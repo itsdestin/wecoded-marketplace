@@ -64,6 +64,27 @@ describe("POST /ratings", () => {
     expect(results[0]?.n).toBe(1);
   });
 
+  it("re-posting or delete + re-post cannot un-hide a rating an admin removed", async () => {
+    const { token, account } = await seed();
+    await seedInstall(account.userId, "foo:bar");
+    const now = Math.floor(Date.now() / 1000);
+    // Admin-hidden with NO report row at all.
+    await env.DB.prepare(
+      `INSERT INTO ratings (user_id, plugin_id, stars, review_text, created_at, updated_at, hidden)
+       VALUES (?, 'foo:bar', 1, 'bad', ?, ?, 2)`
+    ).bind(account.userId, now, now).run();
+    const headers = { "Content-Type": "application/json", Authorization: `Bearer ${token}` };
+    const post = () => SELF.fetch("https://test.local/ratings", {
+      method: "POST", headers, body: JSON.stringify({ plugin_id: "foo:bar", stars: 5 }),
+    });
+    expect((await post()).status).toBe(200);
+    await SELF.fetch("https://test.local/ratings/foo:bar", { method: "DELETE", headers });
+    expect((await post()).status).toBe(200);
+    const row = await env.DB.prepare("SELECT hidden FROM ratings WHERE user_id=? AND plugin_id='foo:bar'")
+      .bind(account.userId).first<{ hidden: number }>();
+    expect(row?.hidden).toBe(2);
+  });
+
   it("rejects stars outside 1-5", async () => {
     const { token, account } = await seed();
     await seedInstall(account.userId, "foo:bar");

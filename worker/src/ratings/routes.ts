@@ -66,12 +66,16 @@ ratingRoutes.post("/ratings", requireAuth, async (c) => {
          stars = excluded.stars,
          review_text = excluded.review_text,
          updated_at = excluded.updated_at,
-         hidden = excluded.hidden`
+         -- WHY: hidden=2 means an admin removed this rating; re-posting must not make it public again.
+         hidden = CASE WHEN ratings.hidden = 2 THEN 2 ELSE excluded.hidden END`
     )
     .bind(userId, pluginId, stars, text, now, now, hidden)
     .run();
 
-  return c.json({ ok: true, hidden: hidden === 1 });
+  const row = await c.env.DB
+    .prepare("SELECT hidden FROM ratings WHERE user_id = ? AND plugin_id = ?")
+    .bind(userId, pluginId).first<{ hidden: number }>();
+  return c.json({ ok: true, hidden: (row?.hidden ?? hidden) !== 0 });
 });
 
 // Public listing of visible reviews for a plugin. No auth required — same as
@@ -134,7 +138,8 @@ ratingRoutes.delete("/ratings/:plugin_id", requireAuth, async (c) => {
   const pluginId = c.req.param("plugin_id");
   const userId = c.get("userId");
   await c.env.DB
-    .prepare("DELETE FROM ratings WHERE user_id = ? AND plugin_id = ?")
+    // WHY: an admin-hidden row (hidden=2) stays, otherwise delete + re-post would bypass the admin's removal.
+    .prepare("DELETE FROM ratings WHERE user_id = ? AND plugin_id = ? AND hidden != 2")
     .bind(userId, pluginId)
     .run();
   return c.json({ ok: true });

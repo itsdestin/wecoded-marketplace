@@ -44,8 +44,10 @@ reportRoutes.delete("/admin/ratings/:user_id/:plugin_id", requireAuth, async (c)
   // tooling URL-encoded this segment — keep decoding; it's a no-op for acct_ ids.
   const userId = decodeURIComponent(c.req.param("user_id"));
   const pluginId = c.req.param("plugin_id");
+  // WHY: 2 (not 1) marks "removed by an admin" on the rating itself, so it survives re-posts, deletes
+  // and report rows going away. Public reads only check hidden = 0, so it stays hidden everywhere.
   const res = await c.env.DB
-    .prepare("UPDATE ratings SET hidden = 1 WHERE user_id = ? AND plugin_id = ?")
+    .prepare("UPDATE ratings SET hidden = 2 WHERE user_id = ? AND plugin_id = ?")
     .bind(userId, pluginId)
     .run();
   if (res.meta.changes === 0) throw notFound("rating not found");
