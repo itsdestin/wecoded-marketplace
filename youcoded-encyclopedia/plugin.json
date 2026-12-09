@@ -1,9 +1,10 @@
 {
   "name": "youcoded-encyclopedia",
   "description": "Personal knowledge system — journaling, encyclopedia, interviewer, librarian, compiler",
-  "version": "1.0.1",
+  "version": "1.0.0",
   "author": { "name": "itsdestin" },
   "license": "MIT",
+  "recommends": ["youcoded-core"],
   "provides": {
     "encyclopedia-update": {
       "description": "Writes facts and observations to the user's personal encyclopedia",

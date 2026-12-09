@@ -1,10 +1,11 @@
 {
   "name": "spotify-services",
   "description": "Spotify Web API + native local desktop control for any Claude Code project. Search, library, playlists, queue, playback. Premium account required.",
-  "version": "0.1.2",
+  "version": "0.1.1",
   "author": { "name": "YouCoded" },
   "license": "MIT",
   "homepage": "https://github.com/itsdestin/wecoded-marketplace/tree/master/spotify-services",
+  "recommends": ["youcoded-core"],
   "provides": {
     "spotify-control": {
       "description": "Spotify Web API + macOS/Windows local desktop control",
