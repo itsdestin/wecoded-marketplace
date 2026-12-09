@@ -179,6 +179,20 @@ accountRoutes.delete("/auth/account", requireAuth, async (c) => {
   const room = c.env.SYNC_HUB.get(c.env.SYNC_HUB.idFromName(userId));
   const erased = await room.fetch("https://synchub.internal/erase", { method: "POST" });
   if (erased.status !== 204) throw new Error(`sync room erase failed: ${erased.status}`);
+  // WHY: the presence room is also outside D1. Without this, the deleted account's socket stays
+  // open and friends keep showing them online (the cascade removes the friendships, so the
+  // later close can't find anyone to tell). Best-effort like the friend-route pokes: a hiccup
+  // here must not block the deletion the user asked for.
+  try {
+    const presence = c.env.PRESENCE.get(c.env.PRESENCE.idFromName("global"));
+    await presence.fetch("https://presence.internal/evict", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ user_id: userId }),
+    });
+  } catch {
+    // Stale presence entries expire on their own; the deletion proceeds.
+  }
   await c.env.DB.batch([
     c.env.DB.prepare(
       "INSERT OR REPLACE INTO handle_releases (handle, released_at) SELECT handle, ? FROM users WHERE id = ? AND handle IS NOT NULL"

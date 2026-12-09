@@ -211,6 +211,20 @@ export class PresenceRoom {
       return new Response(null, { status: 204 });
     }
 
+    // WHY: account deletion. The friendships are about to be cascaded away, so friends must be
+    // told NOW (while we can still look them up) that this person left, and the deleted
+    // account's sockets must be closed so they can't keep sending status frames.
+    if (url.pathname === "/evict" && request.method === "POST") {
+      const { user_id } = (await request.json()) as { user_id: string };
+      await this.broadcastToFriends(user_id, { type: "user-left", id: user_id });
+      for (const sock of this.socketsFor(user_id)) {
+        try { sock.close(4001, "account deleted"); } catch { /* already closing */ }
+      }
+      this.friendCache.delete(user_id);
+      this.friendCachedAt.delete(user_id);
+      return new Response(null, { status: 204 });
+    }
+
     // WebSocket connect — the worker route has already authenticated the
     // session and passes the account id via internal header.
     const userId = request.headers.get("X-Presence-User");
