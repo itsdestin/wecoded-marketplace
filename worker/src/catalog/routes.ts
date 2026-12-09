@@ -366,7 +366,10 @@ catalogRoutes.get("/catalog", async (c) => {
   // this safe: an unprovisioned namespace, an empty KV or a failed publish all degrade
   // to the per-request assembly instead of to a broken catalog. Do not remove it.
   const published = await readPublished(c.env);
-  if (published) return c.body(published.body);
+  // WHY: the ETag above comes from D1's version, which moves on every upsert, but the
+  // stored object only moves at finish. Serving a lagging object under the new ETag made
+  // clients cache the old catalog as if it were current, so use it only when versions match.
+  if (published && published.version === (meta?.version ?? 0)) return c.body(published.body);
   return c.body(await buildCatalogBody(c.env.DB, meta?.updated_at ?? 0));
 });
 
