@@ -85,6 +85,23 @@ describe("POST /ratings", () => {
     expect(row?.hidden).toBe(2);
   });
 
+  it("author's delete erases the text of an admin-removed rating but keeps the row", async () => {
+    const { token, account } = await seed();
+    const now = Math.floor(Date.now() / 1000);
+    await env.DB.prepare(
+      `INSERT INTO ratings (user_id, plugin_id, stars, review_text, created_at, updated_at, hidden)
+       VALUES (?, 'foo:bar', 1, 'bad words', ?, ?, 2)`
+    ).bind(account.userId, now, now).run();
+    const res = await SELF.fetch("https://test.local/ratings/foo:bar", {
+      method: "DELETE", headers: { Authorization: `Bearer ${token}` },
+    });
+    expect(res.status).toBe(200);
+    const row = await env.DB.prepare("SELECT hidden, review_text FROM ratings WHERE user_id=? AND plugin_id='foo:bar'")
+      .bind(account.userId).first<{ hidden: number; review_text: string | null }>();
+    expect(row?.hidden).toBe(2);
+    expect(row?.review_text).toBeNull();
+  });
+
   it("rejects stars outside 1-5", async () => {
     const { token, account } = await seed();
     await seedInstall(account.userId, "foo:bar");

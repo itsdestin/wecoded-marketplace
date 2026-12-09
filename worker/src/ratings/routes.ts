@@ -137,10 +137,16 @@ ratingRoutes.get("/ratings/:plugin_id", async (c) => {
 ratingRoutes.delete("/ratings/:plugin_id", requireAuth, async (c) => {
   const pluginId = c.req.param("plugin_id");
   const userId = c.get("userId");
-  await c.env.DB
-    // WHY: an admin-hidden row (hidden=2) stays, otherwise delete + re-post would bypass the admin's removal.
-    .prepare("DELETE FROM ratings WHERE user_id = ? AND plugin_id = ? AND hidden != 2")
-    .bind(userId, pluginId)
-    .run();
+  // WHY: an admin-removed row (hidden=2) must stay so delete + re-post cannot bypass the removal,
+  // but the author's delete still erases their review text, so their words really are gone (and
+  // out of their data export). Only the empty marker row remains.
+  await c.env.DB.batch([
+    c.env.DB
+      .prepare("UPDATE ratings SET review_text = NULL WHERE user_id = ? AND plugin_id = ? AND hidden = 2")
+      .bind(userId, pluginId),
+    c.env.DB
+      .prepare("DELETE FROM ratings WHERE user_id = ? AND plugin_id = ? AND hidden != 2")
+      .bind(userId, pluginId),
+  ]);
   return c.json({ ok: true });
 });
