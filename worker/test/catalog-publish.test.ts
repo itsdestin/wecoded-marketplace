@@ -30,6 +30,15 @@ describe("the catalog is served from a pre-built object", () => {
     expect(body.entries.map((e) => e.id)).toEqual(["a"]);
   });
 
+  it("a catalog edited since the last publish is built from D1, not served stale under the new ETag", async () => {
+    await post("/admin/catalog/upsert", { source: "docker", run_id: "r1", entries: [entry("a")] });
+    await post("/admin/catalog/finish", { source: "docker", run_id: "r1", retire: [] });
+    // Mid-run: another batch bumps the version but no finish has republished yet.
+    await post("/admin/catalog/upsert", { source: "docker", run_id: "r2", entries: [entry("b")] });
+    const body = await (await SELF.fetch("https://test.local/catalog")).json<{ entries: Array<{ id: string }> }>();
+    expect(body.entries.map((e) => e.id).sort()).toEqual(["a", "b"]);
+  });
+
   it("a run that changed nothing does not republish", async () => {
     await post("/admin/catalog/upsert", { source: "docker", run_id: "r1", entries: [entry("a")] });
     await post("/admin/catalog/finish", { source: "docker", run_id: "r1", retire: [] });
