@@ -16,6 +16,30 @@ export function isValidLoopbackPort(raw: unknown): raw is number {
 }
 
 /**
+ * First four 16-bit groups of an IPv6 address, with any "::" shorthand expanded first.
+ * WHY: splitting the short text form on ":" counts "::" as one piece, so addresses in the
+ * same /64 (e.g. 2001:db8::aaaa:1 and 2001:db8::bbbb:2) landed in different buckets and
+ * dodged the per-network cap.
+ */
+function ipv6Prefix64(ip: string): string {
+  let addr = (ip.split("%")[0] ?? ip).toLowerCase();
+  // A trailing dotted IPv4 (::ffff:1.2.3.4) stands for two 16-bit groups.
+  const v4 = addr.match(/^(.*:)(\d+)\.(\d+)\.(\d+)\.(\d+)$/);
+  if (v4) {
+    const [a = 0, b = 0, c = 0, d = 0] = v4.slice(2).map(Number);
+    addr = v4[1] + ((a << 8) | b).toString(16) + ":" + ((c << 8) | d).toString(16);
+  }
+  const [head, tail, extra] = addr.split("::");
+  if (extra !== undefined) return addr; // malformed; keep distinct rather than guess
+  const h = head ? head.split(":") : [];
+  const t = tail ? tail.split(":") : [];
+  const fill = tail === undefined ? 0 : Math.max(0, 8 - h.length - t.length);
+  const groups = [...h, ...Array<string>(fill).fill("0"), ...t].slice(0, 4);
+  // Normalise leading zeros so "0db8" and "db8" match.
+  return groups.map((g) => (parseInt(g, 16) || 0).toString(16)).join(":");
+}
+
+/**
  * Keyed, day-salted fingerprint of a caller address, for the short-lived
  * "how many sign-ins has this network started" count. Not reversible without the
  * server secret, changes every day, and lives only as long as the device_codes row.
@@ -25,7 +49,7 @@ export function isValidLoopbackPort(raw: unknown): raw is number {
 export async function ipBucket(secret: string, ip: string, nowSec: number): Promise<string> {
   const day = Math.floor(nowSec / 86400);
   let who = ip;
-  if (ip.includes(":")) who = ip.split(":").slice(0, 4).join(":");
+  if (ip.includes(":")) who = ipv6Prefix64(ip);
   return (await sha256Hex(`signin-bucket|${secret}|${day}|${who}`)).slice(0, 24);
 }
 
