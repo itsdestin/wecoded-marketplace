@@ -81,3 +81,36 @@ describe("GET /auth/export — games", () => {
     expect(JSON.stringify(body)).not.toContain(stranger.userId);
   });
 });
+
+// WHY: deleting an account must also drop its presence connection and tell online friends,
+// otherwise friends see a ghost "online" entry until they reconnect.
+describe("DELETE /auth/account — presence", () => {
+  it("closes the account's presence socket and tells friends it left", async () => {
+    const a = await createTestAccount({ handle: `da${Date.now() % 100000}` });
+    const b = await createTestAccount({ handle: `db${Date.now() % 100000}` });
+    const [low, high] = a.userId < b.userId ? [a.userId, b.userId] : [b.userId, a.userId];
+    await env.DB.prepare("INSERT INTO friendships (user_low, user_high, created_at) VALUES (?, ?, ?)")
+      .bind(low, high, Math.floor(Date.now() / 1000)).run();
+    const open = async (t: string) => {
+      const r = await SELF.fetch("https://test.local/social/presence", { headers: { Upgrade: "websocket", Authorization: `Bearer ${t}` } });
+      const w = r.webSocket!; w.accept(); return w;
+    };
+    const tokenA = await issueTestSession(a);
+    const wsA = await open(tokenA);
+    const wsB = await open(await issueTestSession(b));
+    const closed = new Promise<number>((res) => wsA.addEventListener("close", (e) => res((e as CloseEvent).code)));
+    const left = new Promise<any>((res, rej) => {
+      const t = setTimeout(() => rej(new Error("no user-left")), 2000);
+      wsB.addEventListener("message", (ev) => {
+        const d = JSON.parse(ev.data as string);
+        if (d.type === "user-left" && d.id === a.userId) { clearTimeout(t); res(d); }
+      });
+    });
+    await new Promise((r) => setTimeout(r, 150));
+    const res = await SELF.fetch("https://test.local/auth/account", { method: "DELETE", headers: { Authorization: `Bearer ${tokenA}` } });
+    expect(res.status).toBe(204);
+    expect((await left).id).toBe(a.userId);
+    expect(await closed).toBe(4001);
+    wsB.close();
+  });
+});
