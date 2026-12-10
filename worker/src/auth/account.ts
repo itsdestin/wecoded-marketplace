@@ -87,7 +87,7 @@ export function buildHandleClaimBatch(
 
 accountRoutes.patch("/auth/profile", requireAuth, async (c) => {
   const body = await parseJsonBody<{ display_name?: string }>(c);
-  const name = body.display_name?.trim();
+  const name = typeof body.display_name === "string" ? body.display_name.trim() : undefined; // WHY: non-string values gave a 500 (TypeError); now they hit the 400 below;
   if (!name || name.length > 60) throw badRequest("display_name must be 1-60 characters");
   await c.env.DB.prepare("UPDATE users SET display_name = ? WHERE id = ?")
     .bind(name, c.get("userId")).run();
@@ -96,7 +96,7 @@ accountRoutes.patch("/auth/profile", requireAuth, async (c) => {
 
 accountRoutes.put("/auth/handle", requireAuth, async (c) => {
   const body = await parseJsonBody<{ handle?: string }>(c);
-  const handle = body.handle?.trim().toLowerCase();
+  const handle = typeof body.handle === "string" ? body.handle.trim().toLowerCase() : undefined; // WHY: non-string values gave a 500; now a 400;
   if (!handle || !HANDLE_RE.test(handle)) throw badRequest("handle must be 3-30 chars: a-z 0-9 -");
   if (RESERVED_HANDLES.has(handle)) throw badRequest("that handle is reserved");
   const userId = c.get("userId");
@@ -179,6 +179,20 @@ accountRoutes.delete("/auth/account", requireAuth, async (c) => {
   const room = c.env.SYNC_HUB.get(c.env.SYNC_HUB.idFromName(userId));
   const erased = await room.fetch("https://synchub.internal/erase", { method: "POST" });
   if (erased.status !== 204) throw new Error(`sync room erase failed: ${erased.status}`);
+  // WHY: the presence room is also outside D1. Without this, the deleted account's socket stays
+  // open and friends keep showing them online (the cascade removes the friendships, so the
+  // later close can't find anyone to tell). Best-effort like the friend-route pokes: a hiccup
+  // here must not block the deletion the user asked for.
+  try {
+    const presence = c.env.PRESENCE.get(c.env.PRESENCE.idFromName("global"));
+    await presence.fetch("https://presence.internal/evict", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ user_id: userId }),
+    });
+  } catch {
+    // Stale presence entries expire on their own; the deletion proceeds.
+  }
   await c.env.DB.batch([
     c.env.DB.prepare(
       "INSERT OR REPLACE INTO handle_releases (handle, released_at) SELECT handle, ? FROM users WHERE id = ? AND handle IS NOT NULL"

@@ -213,7 +213,8 @@ authRoutes.post("/auth/github/poll", async (c) => {
   // parseJsonBody, not c.req.json(): malformed input becomes a 400, not a 500. See
   // lib/parse-json.ts.
   const body = await parseJsonBody<{ device_code?: string; loopback_secret?: string }>(c);
-  if (!body.device_code) throw badRequest("missing device_code");
+  // WHY: an object/number device_code failed at the DB bind (500); require a string.
+  if (!body.device_code || typeof body.device_code !== "string") throw badRequest("missing device_code");
 
   const row = await c.env.DB
     .prepare(
