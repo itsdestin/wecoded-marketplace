@@ -210,7 +210,6 @@ export class PresenceRoom {
         try { sock.close(4001, "account deleted"); } catch { /* already closing */ }
       }
       this.friendCache.delete(user_id);
-      this.friendCachedAt.delete(user_id);
       return new Response(null, { status: 204 });
     }
 
