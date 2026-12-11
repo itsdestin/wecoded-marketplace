@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { checkPrFiles, runCheck } from "../check-pr.mjs";
+import { checkPrFiles, runCheck, CHECKER_MARKER } from "../check-pr.mjs";
 import { validatePackage, deriveMeta } from "../validate-package.mjs";
 import { buildDoc, gz } from "./helpers.mjs";
 
@@ -190,4 +190,13 @@ test("an update by a non-owner of an existing id is refused", async () => {
 test("an update by the owner merges", async () => {
   const api = fakeApi({ files: two(ID, "modified"), baseOwner: "sam" });
   assert.equal((await runCheck(api, "sam", { autoMerge: true })).merged, true);
+});
+
+test("every comment the checker writes starts with the marker the app looks for", async () => {
+  const refused = fakeApi({ metaOverride: { owner: "someone-else" } });
+  await runCheck(refused, "sam", { autoMerge: true });
+  assert.ok(refused.log.comments.every((c) => c.startsWith(CHECKER_MARKER)));
+  const ok = fakeApi();
+  await runCheck(ok, "sam");
+  assert.ok(ok.log.comments.every((c) => c.startsWith(CHECKER_MARKER)));
 });

@@ -10,6 +10,9 @@
 // "except" list that could grow by accident: the regex is the whole allow-list.
 import { validatePackage, deriveMeta, reservedProblem, PackageError } from "./validate-package.mjs";
 
+// WHY a marker first in every comment: the app shows a rejection reason only from a comment written by this workflow,
+// recognised by its bot login and this marker, so a stranger commenting on the PR cannot put words in the marketplace's mouth.
+export const CHECKER_MARKER = "<!-- youcoded-page-check -->";
 export const PATH_RE = /^pages\/([a-z0-9][a-z0-9-]{0,56}-[a-z0-9]{6})\/(package\.page|meta\.json)$/;
 export const OK_STATUS = new Set(["added", "modified"]);
 
@@ -109,7 +112,7 @@ export async function runCheck(api, author, opts = {}) {
   const expected = deriveMeta(result, author);
   if (JSON.stringify(sortDeep(meta)) !== JSON.stringify(sortDeep(expected))) return refuse(api, "meta.json does not match the package");
   if (!verdict.isNew && (typeof meta.owner !== "string" || meta.owner.toLowerCase() !== owners[verdict.id].toLowerCase())) return refuse(api, "owner may not change");
-  if (!opts.autoMerge) { await api.comment("Checked: this page submission is valid. Automatic merging is off, so a person will merge it."); return { merged: false, checked: true }; }
+  if (!opts.autoMerge) { await api.comment(CHECKER_MARKER + "\nChecked: this page submission is valid. Automatic merging is off, so a person will merge it."); return { merged: false, checked: true }; }
   // Re-verify the head is still the one checked, immediately before merging; merge pinned to the same sha.
   try { if (await moved()) return refuse(api, "the submission changed after it was checked; nothing was merged"); }
   catch { return refuse(api, "the submission changed after it was checked; nothing was merged"); }
@@ -119,7 +122,7 @@ export async function runCheck(api, author, opts = {}) {
 
 async function refuse(api, reason) {
   await api.label("needs-human");
-  await api.comment(`This submission was not merged automatically: ${reason}.`);
+  await api.comment(`${CHECKER_MARKER}\nThis submission was not merged automatically: ${reason}.`);
   return { merged: false, checked: false, reason };
 }
 function sortDeep(v) {
