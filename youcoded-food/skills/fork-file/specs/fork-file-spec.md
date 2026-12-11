@@ -40,7 +40,7 @@ A food tracking skill with two components: grocery/pantry inventory management a
 
 ## Known Issues & Planned Updates
 
-See [GitHub Issues](https://github.com/itsdestin/youcoded-core/issues) for known issues and planned updates.
+See [GitHub Issues](https://github.com/itsdestin/wecoded-marketplace/issues) for known issues and planned updates.
 
 ## Changelog
 

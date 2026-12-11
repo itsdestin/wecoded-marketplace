@@ -126,7 +126,7 @@ Used 1-2 per session within relevant domains during Step 3. Topics include: acad
 
 ## Known Issues & Planned Updates
 
-See [GitHub Issues](https://github.com/itsdestin/youcoded-core/issues) for known issues and planned updates.
+See [GitHub Issues](https://github.com/itsdestin/wecoded-marketplace/issues) for known issues and planned updates.
 
 ## Change Log
 

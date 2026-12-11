@@ -1,10 +1,9 @@
 {
   "name": "youcoded-inbox",
   "description": "Process notes and screenshots from Todoist, Drive, Gmail, and more",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "author": { "name": "itsdestin" },
   "license": "MIT",
-  "recommends": ["youcoded-core"],
   "provides": {
     "inbox-processing": {
       "description": "Processes inbox items from multiple providers (Todoist, Drive, Gmail, screenshots)",
