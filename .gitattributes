@@ -1,0 +1,3 @@
+# WHY: a page's package.page (gzip) and meta.json must reach the Worker and the checker byte for byte; the content id is a
+# hash of those bytes, so no checkout may rewrite line endings (pages sharing review 1, finding 16).
+pages/** -text

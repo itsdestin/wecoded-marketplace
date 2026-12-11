@@ -120,6 +120,8 @@ export function validatePackage(gz, opts = {}) {
   try { pkg = JSON.parse(text); } catch { fail("BAD_FORMAT", "not JSON"); }
   if (!pkg || typeof pkg !== "object" || pkg.format !== "youcoded-page") fail("BAD_FORMAT", "not a youcoded page");
   if (pkg.formatVersion !== SUPPORTED_FORMAT_VERSION) fail("BAD_FORMAT", "unknown format version");
+  // WHY a bad minApp is refused (review 1, finding 22): appAtLeast read an unparsable one as 0.0.0 and let it through.
+  if (pkg.minApp !== undefined && (typeof pkg.minApp !== "string" || !/^\d{1,5}\.\d{1,5}\.\d{1,5}$/.test(pkg.minApp))) fail("BAD_FORMAT", "minApp is not a version");
   if (opts.appVersion !== undefined && typeof pkg.minApp === "string" && !appAtLeast(opts.appVersion, pkg.minApp))
     fail("NEEDS_NEWER_APP", `needs app ${pkg.minApp}`);
   if (typeof pkg.id !== "string" || !ID_RE.test(pkg.id)) fail("BAD_ID", "id is not a lowercase slug ending in 6 random characters");
