@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { gzipSync } from "node:zlib";
 import { fileURLToPath } from "node:url";
-import { validatePackage, deriveMeta, reservedProblem, jsonDepth, PackageError, LIMITS } from "../validate-package.mjs";
+import { validatePackage, deriveMeta, reservedProblem, jsonDepth, jsonShape, PackageError, LIMITS } from "../validate-package.mjs";
 import { buildDoc, gz } from "./helpers.mjs";
 
 const cases = JSON.parse(readFileSync(fileURLToPath(new URL("./fixtures/package-cases.json", import.meta.url)), "utf8")).cases;
@@ -81,4 +81,23 @@ test("meta is derived from the package: abilities from connection kinds, owner f
   assert.deepEqual(m.abilities, ["program", "web"]);
   assert.equal(m.owner, "sam");
   assert.equal(m.id, "money-3f9a2c");
+});
+
+// Review 1 finding 14: counting containers, so a "[]" bomb is refused before JSON.parse.
+test("27 MB of [] is refused as TOO_BIG before it is parsed (nodes, not only depth)", () => {
+  const text = '{"format":"youcoded-page","a":[' + "[],".repeat(9_000_000) + "[]]}";
+  const bomb = gzipSync(Buffer.from(text));
+  const t0 = performance.now();
+  assert.throws(() => validatePackage(bomb), { code: "TOO_BIG" });
+  assert.ok(performance.now() - t0 < 3000);
+});
+test("jsonShape counts containers and depth, ignoring brackets in strings", () => {
+  assert.deepEqual(jsonShape('{"a":[1,[2]],"b":"[[[["}'), { depth: 3, nodes: 3 });
+  assert.ok(jsonShape("[[[[[[", 3).nodes > 3);
+});
+test("page.json with 300,000 containers is refused", () => {
+  const doc = base();
+  const pj = Buffer.from('{"name":"Money","connections":[],"x":[' + "[],".repeat(300_000) + "[]]}");
+  doc.files = doc.files.filter((f) => f.path !== "page.json").concat([{ path: "page.json", size: pj.length, encoding: "utf8", data: pj.toString("utf8") }]);
+  assert.equal(code(doc), "BAD_FORMAT");
 });
