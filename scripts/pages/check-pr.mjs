@@ -16,10 +16,13 @@ export const OK_STATUS = new Set(["added", "modified"]);
 const no = (reason) => ({ ok: false, reason });
 
 /**
- * @param {{filename:string,status:string,previous_filename?:string,mode?:string}[]} files  the PR's file list from the API
+ * @param {{filename:string,status:string,previous_filename?:string}[]} files  the PR's file list from the API
  * @param {string} author  the PR author's GitHub login
- * @param {{owners: Record<string,string>}} base  owner recorded in meta.json on the BASE branch, per existing id
- * @param {{truncated?: boolean}} [opts] truncated: the API list may be incomplete -> refuse
+ * @param {{owners: Record<string,string|null>}} base  per id: the owner recorded on the BASE branch, or null when the
+ *   lookup SUCCEEDED and found no such page. An id that is missing from the map (undefined) means the lookup did not
+ *   happen or failed -> no merge. WHY: "no owner found" must never be confused with "the API failed" (review finding 3b).
+ * @param {{truncated?: boolean, tree?: {path:string,mode:string,type:string}[]}} [opts] truncated: the API list may be
+ *   incomplete -> refuse. tree: the git tree entries of the PR head (REQUIRED).
  * @returns {{ok:true,id:string,isNew:boolean}|{ok:false,reason:string}}
  */
 export function checkPrFiles(files, author, base, opts = {}) {
@@ -31,9 +34,6 @@ export function checkPrFiles(files, author, base, opts = {}) {
     if (!f || typeof f.filename !== "string") return no("unreadable file entry");
     if (!OK_STATUS.has(f.status)) return no(`status ${f.status} is not allowed`);
     if (f.previous_filename) return no("renames are not allowed");
-    // WHY refuse any mode but a plain file when it is given: a symlink entry (120000) or a
-    // submodule (160000) can point outside the folder even when its name looks right.
-    if (f.mode !== undefined && f.mode !== "100644") return no("only plain files are allowed");
     const m = PATH_RE.exec(f.filename);
     if (!m) return no(`path not allowed: ${f.filename}`);
     if (id !== null && id !== m[1]) return no("two different page ids");
@@ -42,8 +42,21 @@ export function checkPrFiles(files, author, base, opts = {}) {
   }
   if (seen.size !== 2) return no("both package.page and meta.json are required");
   if (!/[A-Za-z0-9-]/.test(author || "")) return no("no author");
+  // WHY the mode comes from the git TREE, not the files list: GET /pulls/{n}/files has no `mode` field, so the old
+  // check was dead against the real API and a symlink named meta.json sailed through (review finding 3a). Both
+  // paths must be plain blobs (100644). A missing tree fails closed.
+  if (!Array.isArray(opts.tree)) return no("could not read the file modes");
+  for (const f of files) {
+    const t = opts.tree.find((e) => e && e.path === f.filename);
+    if (!t || t.mode !== "100644" || t.type !== "blob") return no("only plain files are allowed");
+  }
   const owner = base?.owners?.[id];
-  const isNew = owner === undefined;
+  // undefined = the lookup never positively answered; refuse rather than guess "new".
+  if (owner === undefined) return no("could not confirm who owns this page id");
+  const isNew = owner === null;
+  // WHY status is tied to isNew: a new id must be added, an existing one modified (never the reverse).
+  const want = isNew ? "added" : "modified";
+  if (files.some((f) => f.status !== want)) return no(isNew ? "a new page must be added, not modified" : "an existing page must be modified, not added");
   // An existing id is only ever touched by the owner recorded on the base branch.
   if (!isNew && owner.toLowerCase() !== author.toLowerCase()) return no("this page belongs to someone else");
   return { ok: true, id, isNew };
@@ -51,24 +64,40 @@ export function checkPrFiles(files, author, base, opts = {}) {
 
 /**
  * Full check of one PR using an injected `api` (a fake in tests, GitHub in a workflow later):
- *   api.listFiles() -> {files, truncated}; api.headSha(); api.blob(path) -> Buffer (file contents
- *   from the PR head, as DATA); api.baseOwners(id) -> login|null; api.merge(sha); api.comment(text); api.label(name).
- * Never merges unless every check passed; merge is pinned to the head sha that was checked.
+ *   api.headSha(); api.listFiles(sha) -> {files, truncated}; api.tree(sha) -> [{path,mode,type}];
+ *   api.blob(path, sha) -> Buffer (file contents at that sha, as DATA);
+ *   api.baseOwners(id) -> login | null (null ONLY for a clean "no such page"; MUST throw on any other failure);
+ *   api.merge(sha); api.comment(text); api.label(name).
+ * WHY every read is pinned to ONE sha captured once: otherwise an attacker can show the checker head A (bad),
+ * force-push B (clean) for the reads, then push A back, and the merge pin still matches (review finding 3c, the
+ * A->B->A case). The head is re-read before reading is trusted and again immediately before merging; any movement
+ * is a no-merge.
  * @param {{autoMerge?: boolean}} opts autoMerge false = check-and-comment only
  */
 export async function runCheck(api, author, opts = {}) {
   const checkedSha = await api.headSha();
-  const { files, truncated } = await api.listFiles();
+  if (typeof checkedSha !== "string" || !checkedSha) return refuse(api, "could not read the submission's head");
+  const moved = async () => (await api.headSha()) !== checkedSha;
+  let files, truncated, tree;
+  try { ({ files, truncated } = await api.listFiles(checkedSha)); tree = await api.tree(checkedSha); }
+  catch { return refuse(api, "could not read the submission"); }
+  if (!Array.isArray(files)) return refuse(api, "could not read the submission");
   const owners = {};
-  const idGuess = files.map((f) => PATH_RE.exec(f.filename)?.[1]).find(Boolean);
-  if (idGuess) { const o = await api.baseOwners(idGuess); if (o) owners[idGuess] = o; }
-  const verdict = checkPrFiles(files, author, { owners }, { truncated });
+  const idGuess = files.map((f) => PATH_RE.exec(f?.filename ?? "")?.[1]).find(Boolean);
+  if (idGuess) {
+    let o;
+    try { o = await api.baseOwners(idGuess); } catch { return refuse(api, "could not confirm who owns this page id"); }
+    // Only a string (owner) or an explicit null (clean "none") counts as an answer.
+    if (typeof o === "string" && o) owners[idGuess] = o;
+    else if (o === null) owners[idGuess] = null;
+  }
+  const verdict = checkPrFiles(files, author, { owners }, { truncated, tree });
   if (!verdict.ok) return refuse(api, verdict.reason);
 
   let pkgBytes, meta;
   try {
-    pkgBytes = await api.blob(`pages/${verdict.id}/package.page`);
-    meta = JSON.parse((await api.blob(`pages/${verdict.id}/meta.json`)).toString("utf8"));
+    pkgBytes = await api.blob(`pages/${verdict.id}/package.page`, checkedSha);
+    meta = JSON.parse((await api.blob(`pages/${verdict.id}/meta.json`, checkedSha)).toString("utf8"));
   } catch { return refuse(api, "could not read the submitted files"); }
   let result;
   try { result = validatePackage(pkgBytes, { appVersion: "999.0.0" }); }
@@ -79,11 +108,11 @@ export async function runCheck(api, author, opts = {}) {
   // WHY owner = the PR author, never the package: the author cannot claim to be someone else.
   const expected = deriveMeta(result, author);
   if (JSON.stringify(sortDeep(meta)) !== JSON.stringify(sortDeep(expected))) return refuse(api, "meta.json does not match the package");
-  if (!verdict.isNew) {
-    const baseOwner = (await api.baseOwners(verdict.id)) ?? "";
-    if (baseOwner.toLowerCase() !== author.toLowerCase() || meta.owner.toLowerCase() !== baseOwner.toLowerCase()) return refuse(api, "owner may not change");
-  }
+  if (!verdict.isNew && (typeof meta.owner !== "string" || meta.owner.toLowerCase() !== owners[verdict.id].toLowerCase())) return refuse(api, "owner may not change");
   if (!opts.autoMerge) { await api.comment("Checked: this page submission is valid. Automatic merging is off, so a person will merge it."); return { merged: false, checked: true }; }
+  // Re-verify the head is still the one checked, immediately before merging; merge pinned to the same sha.
+  try { if (await moved()) return refuse(api, "the submission changed after it was checked; nothing was merged"); }
+  catch { return refuse(api, "the submission changed after it was checked; nothing was merged"); }
   try { await api.merge(checkedSha); } catch { return refuse(api, "the submission changed after it was checked; nothing was merged"); }
   return { merged: true, checked: true };
 }
