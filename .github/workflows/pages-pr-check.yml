@@ -1,0 +1,53 @@
+# Checks a pull request that adds or updates a public page (pages/<id>/package.page + meta.json) and COMMENTS
+# its verdict. It does NOT merge anything: automatic merging has not been approved by the owner, and there is no
+# merge step in this file or in scripts/pages/run-check.mjs (its merge function always throws). A person merges.
+# scripts/pages/test/workflow.test.mjs fails if a merge step ever appears here by accident.
+#
+# Why pull_request_target at all: a page is usually submitted from a FORK, and a plain pull_request run from a fork
+# has no token that may comment. The price is that this runs with a write-capable token, so the rules are strict:
+#   1. It checks out the BASE commit only (github.event.pull_request.base.sha) - never the pull request's head.
+#   2. It runs only scripts/pages/run-check.mjs, which comes from that base checkout. Nothing from the PR is executed.
+#   3. The PR's files reach the checker as DATA through the GitHub API (blobs), never as files on disk.
+#   4. No PR-controlled text is placed in a `run:` line: the PR number, author and head repository come in as env
+#      values and the script validates each one.
+#   5. Least permission: read the repo, write comments and labels on pull requests. No contents: write.
+# It does not run on pushes at all (so never on session/** branches).
+name: Pages PR check
+
+on:
+  pull_request_target:
+    types: [opened, synchronize, reopened]
+    branches: [master]
+    paths:
+      - 'pages/**'
+
+permissions:
+  contents: read
+  pull-requests: write
+
+# One check per pull request at a time; a newer push to the PR replaces an older run.
+concurrency:
+  group: pages-pr-check-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ github.event.pull_request.base.sha }}
+          persist-credentials: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
+        with:
+          node-version: "22"
+      - name: Check the submission (comment only, never merges)
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          PR_AUTHOR: ${{ github.event.pull_request.user.login }}
+          HEAD_REPO: ${{ github.event.pull_request.head.repo.full_name }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: node scripts/pages/run-check.mjs

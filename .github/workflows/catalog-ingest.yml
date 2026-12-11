@@ -8,6 +8,14 @@ on:
   # A merged plugin PR therefore appears within the hour, which is the promise.
   schedule:
     - cron: "13 * * * *"
+  # A merged page appears in the marketplace right away instead of waiting up to an hour. The path filter is what makes
+  # this safe against the [skip ci] problem above: it fires only for a change under pages/**, which is committed by a
+  # person's merge (a push made with GITHUB_TOKEN would not trigger it, and nothing in this repo pushes pages/ that way).
+  # The run is limited to the `pages` source below, so a page merge never re-reads every plugin source.
+  push:
+    branches: [master]
+    paths:
+      - 'pages/**'
   workflow_dispatch:
     inputs:
       source:
@@ -72,7 +80,7 @@ jobs:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           # WHY via env: dispatch input text pasted straight into the script is
           # interpreted by the shell; as an env var it stays plain data.
-          IN_SOURCE: ${{ inputs.source }}
+          IN_SOURCE: ${{ github.event_name == 'push' && 'pages' || inputs.source }}
           IN_RESCAN: ${{ inputs.force_rescan }}
           IN_MASS: ${{ inputs.allow_mass_retire }}
         run: |

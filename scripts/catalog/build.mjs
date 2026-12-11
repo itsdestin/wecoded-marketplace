@@ -22,11 +22,13 @@ const SOURCES = {
   docker: () => import("./sources/docker.mjs"),
   "awesome-copilot": () => import("./sources/awesome-copilot.mjs"),
   cursorrules: () => import("./sources/cursorrules.mjs"),
+  pages: () => import("./sources/pages.mjs"),
 };
 
 const runId = `${new Date().toISOString().replace(/[-:T]/g, "").slice(0, 14)}-${process.env.GITHUB_RUN_ID ?? "local"}`;
 const client = dryRun ? null : createWorkerClient({ host, token: process.env.CATALOG_INGEST_TOKEN ?? (() => { throw new Error("CATALOG_INGEST_TOKEN missing"); })() });
 const report = { runId, sources: {} };
+const emptyOk = new Set(); // sources whose module says an empty result is healthy (pages: none published yet)
 const names = only ? [only] : Object.keys(SOURCES);
 
 for (const name of names) {
@@ -38,7 +40,9 @@ for (const name of names) {
   if (!SOURCES[name]) throw new Error(unknownSourceMessage(name, Object.keys(SOURCES)));
   const started = Date.now();
   try {
-    const { collect } = await SOURCES[name]();
+    const mod = await SOURCES[name]();
+    if (mod.mayBeEmpty) emptyOk.add(name);
+    const { collect } = mod;
     // What the catalog already holds: every LIVE id → "<commit>:<rules>", one map per
     // Worker source (wecoded emits under "wecoded" AND "anthropic"). Two jobs: the source
     // compares values to skip re-reading unchanged repos, and this loop uses the KEY SET
@@ -87,7 +91,7 @@ for (const name of names) {
 // stayed green. "Saw" is sent + skipped — a source that was genuinely unchanged reports
 // everything as skipped and passes.
 for (const [src, r] of Object.entries(report.sources)) {
-  if (!r.error && !r.refused && (r.sent ?? 0) + (r.skipped ?? 0) === 0) {
+  if (!r.error && !r.refused && !emptyOk.has(src) && (r.sent ?? 0) + (r.skipped ?? 0) === 0) {
     console.error(`[${src}] saw 0 rows — the source is broken or its upstream moved.`);
     process.exitCode = 1;
   }

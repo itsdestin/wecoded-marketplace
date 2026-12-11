@@ -14,7 +14,15 @@ import { buildCatalogBody, publishCatalog, publishedVersion, readPublished } fro
 
 export const catalogRoutes = new Hono<HonoEnv>();
 
-const SOURCES = new Set(["wecoded", "anthropic", "docker", "awesome-copilot", "cursorrules"]);
+const SOURCES = new Set(["wecoded", "anthropic", "docker", "awesome-copilot", "cursorrules", "pages"]);
+/** Public pages (pages sharing task 22). Their rows live in the same table, so ratings, reports and install
+ *  counts accept a page id exactly like a plugin id (requireCatalogId reads this table) - but they are kept
+ *  OUT of GET /catalog and served on GET /catalog/pages with their own version, for two reasons: an older app
+ *  would draw a page row as a plugin card and fail on the kind it does not know, and a page being published
+ *  must not change the big catalog's ETag (every device would re-download megabytes for one page). */
+export const PAGES_SOURCE = "pages";
+/** Same pattern the pages checker uses for a folder name (scripts/pages/check-pr.mjs). */
+const PAGE_ID_RE = /^[a-z0-9][a-z0-9-]{0,56}-[a-z0-9]{6}$/;
 const MAX_BATCH = 500;
 /** Same bound as validateId (lib/validate.ts), so every stored id can be read back through
  *  GET /catalog/:id. */
@@ -133,9 +141,13 @@ async function ensureRun(db: D1Database, runId: string, source: string, now: num
 /** The ETag of GET /catalog is this number. Bumped by every write that changes what a
  *  client would receive — never by a no-op hour, so an unchanged catalog keeps every
  *  client's cached copy valid. */
-async function bumpCatalogVersion(db: D1Database, now: number): Promise<void> {
-  await db.prepare("UPDATE catalog_meta SET version = version + 1, updated_at = ? WHERE id = 'v'").bind(now).run();
+async function bumpCatalogVersion(db: D1Database, now: number, row = "v"): Promise<void> {
+  // WHY an upsert: the 'pages' version row needs no migration; its first bump creates it.
+  await db.prepare("INSERT INTO catalog_meta (id, version, updated_at) VALUES (?, 1, ?) ON CONFLICT(id) DO UPDATE SET version = version + 1, updated_at = excluded.updated_at")
+    .bind(row, now).run();
 }
+/** Which version row a source's writes move: pages have their own, so they never change the big catalog's ETag. */
+const versionRowFor = (source: string) => (source === PAGES_SOURCE ? "pages" : "v");
 
 /** The current catalog version — one row, and the whole reason a "nothing changed"
  *  reply is cheap. */
@@ -165,17 +177,29 @@ catalogRoutes.post("/admin/catalog/upsert", requireIngestToken, async (c) => {
     if (!raw.catalog || typeof raw.catalog.itemType !== "string") throw badRequest(`entry ${raw.id} has no catalog.itemType`);
   }
 
+  // WHY (pages): a page id is chosen by a stranger. It may never take over a row that belongs to a plugin or any
+  // other source, and no other source may take over a page row. Checked on the ids alone, before anything is written.
+  if (body.source === PAGES_SOURCE) {
+    for (const raw of body.entries) if (!PAGE_ID_RE.test(raw.id as string)) throw badRequest(`entry ${raw.id} is not a page id`);
+  }
+
   // Read the stored JSON for this batch's ids up front — one query per 100 ids (the D1
   // parameter cap), not one per row — because the merge AND the write-skip both need it.
   const stored = new Map<string, string>();
   // WHY: retiring only flips the `deprecated` column, never the JSON, so the JSON alone
   // cannot tell us a row is retired. Track which stored rows are retired separately.
   const retiredIds = new Set<string>();
+  const storedSource = new Map<string, string>();
   for (const ids of chunks(body.entries.map((e) => e.id as string), IN_CHUNK)) {
     const { results } = await c.env.DB
-      .prepare(`SELECT id, entry_json, deprecated FROM catalog_items WHERE id IN (${ids.map(() => "?").join(",")})`)
-      .bind(...ids).all<{ id: string; entry_json: string; deprecated: number }>();
-    for (const r of results) { stored.set(r.id, r.entry_json); if (r.deprecated) retiredIds.add(r.id); }
+      .prepare(`SELECT id, entry_json, deprecated, source FROM catalog_items WHERE id IN (${ids.map(() => "?").join(",")})`)
+      .bind(...ids).all<{ id: string; entry_json: string; deprecated: number; source: string }>();
+    for (const r of results) { stored.set(r.id, r.entry_json); storedSource.set(r.id, r.source); if (r.deprecated) retiredIds.add(r.id); }
+  }
+
+  for (const raw of body.entries) {
+    const was = storedSource.get(raw.id as string);
+    if (was !== undefined && (was === PAGES_SOURCE) !== (body.source === PAGES_SOURCE)) throw badRequest(`entry ${raw.id} already belongs to another source`);
   }
 
   const stmt = c.env.DB.prepare(
@@ -207,7 +231,7 @@ catalogRoutes.post("/admin/catalog/upsert", requireIngestToken, async (c) => {
     await c.env.DB.batch(batch);
     await c.env.DB.prepare("UPDATE catalog_runs SET upserted = upserted + ? WHERE id = ? AND source = ?")
       .bind(batch.length, body.run_id, body.source).run();
-    await bumpCatalogVersion(c.env.DB, now);
+    await bumpCatalogVersion(c.env.DB, now, versionRowFor(body.source));
   }
   return c.json({ ok: true, upserted: batch.length, unchanged });
 });
@@ -249,7 +273,7 @@ catalogRoutes.post("/admin/catalog/finish", requireIngestToken, async (c) => {
   }
   await c.env.DB.prepare("UPDATE catalog_runs SET finished_at = ?, retired = ?, note = ? WHERE id = ? AND source = ?")
     .bind(now, retired, body.note ?? null, body.run_id, body.source).run();
-  if (retired) await bumpCatalogVersion(c.env.DB, now);
+  if (retired) await bumpCatalogVersion(c.env.DB, now, versionRowFor(body.source));
 
   // Publish only when THIS RUN actually changed the catalog. The signal is the run
   // row's own counters, not a version diff taken across this one request: a run's
@@ -262,7 +286,8 @@ catalogRoutes.post("/admin/catalog/finish", requireIngestToken, async (c) => {
   // falls back to D1, and the next changed run republishes.
   const runRow = await c.env.DB.prepare("SELECT upserted FROM catalog_runs WHERE id = ? AND source = ?")
     .bind(body.run_id, body.source).first<{ upserted: number }>();
-  if ((runRow?.upserted ?? 0) > 0 || retired > 0) {
+  // Pages are not part of the published big catalog (see PAGES_SOURCE), so a pages run never republishes it.
+  if (body.source !== PAGES_SOURCE && ((runRow?.upserted ?? 0) > 0 || retired > 0)) {
     try { await publishCatalog(c.env); }
     catch (err) { console.error("catalog publish failed", err); }
   }
@@ -381,6 +406,30 @@ catalogRoutes.get("/catalog", async (c) => {
     return c.body(published.body);
   }
   return c.body(await buildCatalogBody(c.env.DB, meta?.updated_at ?? 0));
+});
+
+// GET /catalog/pages: the public pages, small and on their own version (see PAGES_SOURCE). Registered BEFORE
+// /catalog/:id so "pages" is never read as a listing id. Same 304-before-reading discipline as GET /catalog.
+catalogRoutes.get("/catalog/pages", async (c) => {
+  if (catalogDisabled(c.env)) return c.text("catalog temporarily unavailable", 503);
+  const meta = await c.env.DB.prepare("SELECT version, updated_at FROM catalog_meta WHERE id = 'pages'")
+    .first<{ version: number; updated_at: number }>();
+  const etag = `"pages-${meta?.version ?? 0}"`;
+  c.header("Cache-Control", "public, max-age=300");
+  c.header("ETag", etag);
+  if (c.req.header("If-None-Match") === etag) return c.body(null, 304);
+  c.header("Content-Type", "application/json");
+  const parts: string[] = [];
+  let after = "";
+  for (;;) {
+    const { results } = await c.env.DB
+      .prepare("SELECT id, entry_json FROM catalog_items WHERE deprecated = 0 AND source = ? AND id > ? ORDER BY id LIMIT 500")
+      .bind(PAGES_SOURCE, after).all<{ id: string; entry_json: string }>();
+    for (const r of results) parts.push(r.entry_json);
+    if (results.length < 500) break;
+    after = results[results.length - 1]!.id;
+  }
+  return c.body(`{"generated_at":${meta?.updated_at ?? 0},"entries":[${parts.join(",")}]}`);
 });
 
 async function oneEntry(c: Context<HonoEnv>, id: string) {

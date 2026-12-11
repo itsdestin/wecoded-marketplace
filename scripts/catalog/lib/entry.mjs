@@ -1,6 +1,6 @@
 // The shape the app reads: today's index.json row + `catalog`. Keep in step
 // with desktop/src/shared/types.ts SkillEntry and catalog-types.ts CatalogMeta.
-export const CATALOG_SOURCES = ["wecoded", "anthropic", "docker", "awesome-copilot", "cursorrules"];
+export const CATALOG_SOURCES = ["wecoded", "anthropic", "docker", "awesome-copilot", "cursorrules", "pages"];
 
 /** Which COLLECTOR feeds each of those destinations. The two lists are not the same list,
  *  and that is the whole point: `anthropic` is a destination with no collector of its own —
@@ -12,6 +12,7 @@ export const DESTINATION_COLLECTOR = {
   docker: "docker",
   "awesome-copilot": "awesome-copilot",
   cursorrules: "cursorrules",
+  pages: "pages",
 };
 
 /** The destinations one collector writes to, in declaration order. */
@@ -54,7 +55,7 @@ export function licenseToSpdx(name) {
   return SPDX.get(k) ?? (/^[A-Za-z0-9.+-]+$/.test(name.trim()) ? name.trim() : undefined);
 }
 
-const SOURCE_MARKETPLACE = { wecoded: "youcoded", anthropic: "anthropic", docker: "docker", "awesome-copilot": "awesome-copilot", cursorrules: "cursorrules" };
+const SOURCE_MARKETPLACE = { wecoded: "youcoded", anthropic: "anthropic", docker: "docker", "awesome-copilot": "awesome-copilot", cursorrules: "cursorrules", pages: "pages" };
 
 /** One capability line per distinct (kind, label, detail), in first-seen order.
  *
@@ -92,7 +93,9 @@ function dedupeCapabilities(caps) {
 export function makeEntry(o) {
   const entry = {
     id: o.id,
-    type: o.itemType === "prompt" ? "prompt" : "plugin",
+    // WHY "page": a page row is not a plugin. The Worker keeps page rows OUT of GET /catalog (older apps would
+    // draw them as plugin cards and fail on the unknown kind) and serves them on GET /catalog/pages.
+    type: o.itemType === "prompt" ? "prompt" : o.itemType === "page" ? "page" : "plugin",
     displayName: o.displayName,
     description: o.description ?? "",
     category: o.category ?? "development",
@@ -112,6 +115,8 @@ export function makeEntry(o) {
       ...(o.partOf ? { partOf: o.partOf } : {}),
       ...(o.upstreamId ? { upstreamId: o.upstreamId } : {}),
       ...(typeof o.stars === "number" ? { stars: o.stars } : {}),
+      // Page-only facts (scripts/catalog/sources/pages.mjs). Nothing in it may move on its own (rule 3).
+      ...(o.page ? { page: o.page } : {}),
     },
   };
   for (const k of ["publishedAt", "updatedAt", "sourceSubdir", "sourceSha", "repoUrl", "tagline", "longDescription", "lifeArea", "audience", "components", "prompt", "pluginName", "deprecated"]) {
