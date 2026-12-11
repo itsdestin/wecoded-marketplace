@@ -48,14 +48,17 @@ reportRoutes.delete("/admin/ratings/:user_id/:plugin_id", requireAuth, async (c)
     .prepare("UPDATE ratings SET hidden = 1 WHERE user_id = ? AND plugin_id = ?")
     .bind(userId, pluginId)
     .run();
-  if (res.meta.changes === 0) throw notFound("rating not found");
-  await c.env.DB
+  // WHY: resolve open reports even when no rating row changed. The author may have deleted the
+  // rating (or the report named a rating that never existed); otherwise that report could never
+  // be cleared from the admin queue. We only 404 when there was nothing at all to act on.
+  const resolved = await c.env.DB
     .prepare(
       `UPDATE reports SET resolved_at = ?, resolution = 'hidden'
        WHERE rating_user_id = ? AND rating_plugin_id = ? AND resolved_at IS NULL`
     )
     .bind(Math.floor(Date.now() / 1000), userId, pluginId)
     .run();
+  if (res.meta.changes === 0 && resolved.meta.changes === 0) throw notFound("rating not found");
   return c.json({ ok: true });
 });
 

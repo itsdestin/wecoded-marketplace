@@ -14,9 +14,14 @@ import { badRequest } from "./errors";
  * it to use this helper, that would change its semantics to a 400.
  */
 export async function parseJsonBody<T>(c: Context): Promise<T> {
+  let parsed: T;
   try {
-    return (await c.req.json()) as T;
+    parsed = (await c.req.json()) as T;
   } catch {
     throw badRequest("request body must be valid JSON");
   }
+  // WHY: a literal `null` body is valid JSON but every caller reads fields off the
+  // result, so null crashed them with a 500. Reject it as a client error instead.
+  if (parsed === null) throw badRequest("request body must be valid JSON");
+  return parsed;
 }

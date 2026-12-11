@@ -1,14 +1,14 @@
 {
-  "timestamp": "2026-11-19T00:03:12.002Z",
-  "totalEntries": 371,
+  "timestamp": "2026-12-09T10:42:22.518Z",
+  "totalEntries": 370,
   "counts": {
     "added": 0,
-    "updated": 1,
-    "unchanged": 330,
-    "deprecated": 0
+    "updated": 15,
+    "unchanged": 314,
+    "deprecated": 1
   },
   "components": {
-    "extracted": 69,
+    "extracted": 81,
     "failed": [
       {
         "id": "xcode",
@@ -16,7 +16,7 @@
       }
     ],
     "truncated": [],
-    "startedAt": "2026-11-19T00:03:10.847Z",
-    "finishedAt": "2026-11-19T00:03:11.980Z"
+    "startedAt": "2026-12-09T10:42:17.204Z",
+    "finishedAt": "2026-12-09T10:42:22.492Z"
   }
 }

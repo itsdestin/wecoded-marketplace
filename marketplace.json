@@ -36,22 +36,6 @@
       "prompt": "/publish-to-marketplace"
     },
     {
-      "name": "youcoded-core",
-      "displayName": "YouCoded Core",
-      "description": "Foundation toolkit — safety hooks, commands, sync infrastructure, diagnostics",
-      "author": {
-        "name": "@destin",
-        "github": "destinationunknown"
-      },
-      "category": "productivity",
-      "source": {
-        "source": "url",
-        "url": "https://github.com/itsdestin/youcoded-core.git"
-      },
-      "homepage": "https://github.com/itsdestin/youcoded-core",
-      "removable": false
-    },
-    {
       "name": "youcoded-encyclopedia",
       "displayName": "Encyclopedia",
       "description": "Personal knowledge system — journaling, encyclopedia, interviewer, librarian, compiler",
