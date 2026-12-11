@@ -9,6 +9,21 @@
 import { gunzipSync } from "node:zlib";
 import { contentId, pathProblem, isDotPath } from "./content-id.mjs";
 
+// WHY (review 3, finding 10): text a stranger writes is drawn in listings and popups; a right-to-left override reorders the words beside it and a name of
+// zero-width spaces draws as nothing. KEEP IN STEP with PAGE_SESSION_HIDDEN_CHARS in youcoded/desktop/src/shared/pages-types.ts (the app's own test compares them).
+export const HIDDEN_CHARS = /[\p{Cf}\u{E0000}-\u{E007F}]/u;
+
+function hasHiddenText(root) {
+  const stack = [root];
+  while (stack.length) {
+    const v = stack.pop();
+    if (typeof v === "string") { if (HIDDEN_CHARS.test(v)) return true; }
+    else if (Array.isArray(v)) stack.push(...v);
+    else if (v && typeof v === "object") for (const [k, x] of Object.entries(v)) { if (HIDDEN_CHARS.test(k)) return true; stack.push(x); }
+  }
+  return false;
+}
+
 export const LIMITS = {
   maxFiles: 200,
   maxInflatedJson: 28 * 1024 * 1024, // 20 MB of bytes is about 27 MB as base64
@@ -126,6 +141,8 @@ export function validatePackage(gz, opts = {}) {
     fail("NEEDS_NEWER_APP", `needs app ${pkg.minApp}`);
   if (typeof pkg.id !== "string" || !ID_RE.test(pkg.id)) fail("BAD_ID", "id is not a lowercase slug ending in 6 random characters");
   if (typeof pkg.name !== "string" || !pkg.name.trim()) fail("BAD_FORMAT", "no name");
+  if (HIDDEN_CHARS.test(pkg.name)) fail("BAD_FORMAT", "name holds hidden or text-direction characters");
+  if (typeof pkg.description === "string" && HIDDEN_CHARS.test(pkg.description)) fail("BAD_FORMAT", "description holds hidden or text-direction characters");
   // WHY the caps (review 1, finding 18): name and description flow to the record, the popup and the assistant.
   if (pkg.name.length > LIMITS.maxName) fail("BAD_FORMAT", "name is too long");
   if (pkg.description !== undefined && (typeof pkg.description !== "string" || pkg.description.length > LIMITS.maxDescription)) fail("BAD_FORMAT", "description is too long");
@@ -141,6 +158,7 @@ export function validatePackage(gz, opts = {}) {
     if (!f || typeof f !== "object") fail("BAD_FILE", "bad file entry");
     const bad = pathProblem(f.path);
     if (bad) fail("BAD_PATH", `${bad}: ${JSON.stringify(f.path)}`);
+    if (HIDDEN_CHARS.test(f.path)) fail("BAD_PATH", `hidden characters in a file name: ${JSON.stringify(f.path)}`);
     if (isDotPath(f.path)) fail("BAD_PATH", `dot-file: ${f.path}`);
     const lower = f.path.toLowerCase();
     if (seen.has(lower)) fail("CASE_TWIN", `two paths equal ignoring case: ${f.path}`);
@@ -162,6 +180,7 @@ export function validatePackage(gz, opts = {}) {
   try { pageJson = JSON.parse(pageJsonText); } catch { fail("BAD_FORMAT", "page.json is not JSON"); }
   if (!pageJson || typeof pageJson !== "object" || Array.isArray(pageJson)) fail("BAD_FORMAT", "page.json is not an object");
   if ("updatedAt" in pageJson) fail("BAD_FORMAT", "page.json carries updatedAt (not canonical)");
+  if (hasHiddenText(pageJson)) fail("BAD_FORMAT", "page.json holds hidden or text-direction characters");
 
   const programFiles = pageJson.programFiles === undefined ? [] : pageJson.programFiles;
   if (!Array.isArray(programFiles) || programFiles.some((p) => typeof p !== "string")) fail("PROGRAM_FILES", "programFiles must be a list of paths");
