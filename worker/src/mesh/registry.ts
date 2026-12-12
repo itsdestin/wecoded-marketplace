@@ -138,10 +138,13 @@ export async function reconcileTotals(env: Db): Promise<{ repaired: boolean; dri
  *  old amount swapped for `want` stays at or under `limit` (a decrease always fits). One statement: the check and the write cannot be split by another
  *  set, the totals trigger moves the total with the row, and repeating it after a lost reply writes the same value, so a retry can neither double
  *  count nor leak (and it heals an earlier leak). "norow" = this room has no registry row; "full" = it does not fit. */
-export async function setReservation(env: Db, room: string, want: number, limit: number): Promise<"ok" | "full" | "norow"> {
+export async function setReservation(env: Db, room: string, want: number, limit: number): Promise<"ok" | "full" | "norow" | "unavailable"> {
   const r = await env.DB.prepare("UPDATE mesh_rooms SET bytes = ?1 WHERE room = ?2 AND (?1 <= bytes OR (SELECT bytes FROM mesh_totals WHERE id=1) - bytes + ?1 <= ?3)").bind(want, room, limit).run();
   if (r.meta.changes > 0) return "ok";
-  return (await roomRegistered(env, room)) ? "full" : "norow";
+  if (!(await roomRegistered(env, room))) return "norow";
+  // A missing totals row makes the check above fail for EVERY room: that is a registry fault, not "the relay is full". Repair it and report it as temporary.
+  if (!(await env.DB.prepare("SELECT 1 AS x FROM mesh_totals WHERE id=1").first())) { await ensureTotals(env); return "unavailable"; }
+  return "full";
 }
 
 /** A room whose OBJECT holds a roster is re-listed whatever the ceilings say (review M3): the object is the truth, and refusing it would lock a

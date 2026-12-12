@@ -863,7 +863,7 @@ describe("fourth pass: the lock", () => {
     const c = set.conns[0]!, d = set.devices[0]!;
     const first = await c.call(holdHeader(d, "chat:1", 11, undefined, { line: true }) as any, bytesOf(1_000_000));
     expect(first.h).toMatchObject({ op: "refused", reason: "registry-unavailable" });   // the object could not tell; the app keeps the frame
-    expect(await roomBytes(set.room)).toBe(8 * 1024 * 1024);                              // but the registry did take it
+    expect(await roomBytes(set.room)).toBe(8 * 1024 * 1024);                              // the registry did take it; the alarm (not a quick retry) re-sends the object's figure
     const again = await c.call(holdHeader(d, "chat:1", 11, undefined, { line: true }) as any, bytesOf(1_000_000));
     expect(again.h.op).toBe("stored");
     expect(await roomBytes(set.room)).toBe(8 * 1024 * 1024);                              // the same value, not 16 MiB
@@ -1008,5 +1008,97 @@ describe("fourth pass: the lock", () => {
     const full = await create(b, openEnv({ MESH_MAX_SETS: "1" }));
     expect(full.status).toBe(503);
     expect(((await full.json()) as any).error).toBe("ceiling");
+  });
+});
+
+
+describe("fifth pass: nothing released before a reservation, bounded calls, late commits healed, no write per message", () => {
+  it("S-A: when the reservation is refused, NOTHING was released or created in pass one (no chat line lost, no group row, no announcement)", async () => {
+    const set = await pairedOpenSet();
+    await inRoom(set.room, (r) => { r.limits.setCap = 10_500_000; });
+    await fillToFloor(set, "chat:1");                                                    // 10 MB in chat:1
+    await env.DB.prepare("INSERT INTO mesh_rooms(room,created_at,last_seen,connected,paired,bytes) VALUES(?,?,?,1,1,?)").bind("bb".repeat(32), Date.now(), Date.now(), 100 * 1024 ** 3).run();
+    const before = await inRoom(set.room, (r: any) => ({ total: r.totalBytes(), groups: r.sql.exec("SELECT count(*) n FROM groups").one().n, frames: r.sql.exec("SELECT count(*) n FROM frames").one().n }));
+    const heard: string[] = [];
+    set.conns[1]!.ws.addEventListener("message", () => heard.push("msg"));
+    const r = await set.conns[0]!.call(holdHeader(set.devices[0]!, "chat:2", 11, undefined, { line: true }) as any, bytesOf(1_000_000)); // would force chat:1 to be released
+    expect(r.h).toMatchObject({ op: "over-limit", why: "set", fill: "full" });
+    const after = await inRoom(set.room, (x: any) => ({ total: x.totalBytes(), groups: x.sql.exec("SELECT count(*) n FROM groups").one().n, frames: x.sql.exec("SELECT count(*) n FROM frames").one().n }));
+    expect(after).toEqual(before);
+    await sleep(50);
+    expect(heard).toEqual([]);                                                           // no "released" went out
+  });
+  it("S-A: once the reservation is granted the same hold releases what it must and stores", async () => {
+    const set = await pairedOpenSet();
+    await inRoom(set.room, (r) => { r.limits.setCap = 10_500_000; });
+    await fillToFloor(set, "chat:1");
+    const r = await set.conns[0]!.call(holdHeader(set.devices[0]!, "chat:2", 11, undefined, { line: true }) as any, bytesOf(1_000_000));
+    expect(r.h.op).toBe("stored");
+    await set.conns[1]!.waitFor("released");
+  });
+  it("S-B: a HUNG database releases the lock within the timeout; the next hold is served", async () => {
+    const set = await pairedOpenSet();
+    await fillToFloor(set);
+    await inRoom(set.room, (r: any) => { r.registryTimeoutMs = 150; });
+    const hang = { prepare: (sql: string) => { const st = env.DB.prepare(sql); const never = () => new Promise<never>(() => {}); return { bind: (...a: any[]) => ({ run: never, first: never, all: never }), run: never, first: never, all: never, st }; }, batch: () => new Promise<never>(() => {}) } as any;
+    await useDb(set.room, hang);
+    const t = Date.now();
+    const first = await set.conns[0]!.call(holdHeader(set.devices[0]!, "chat:1", 11, undefined, { line: true }) as any, bytesOf(1_000_000));
+    expect(first.h).toMatchObject({ op: "refused", reason: "registry-unavailable" });
+    expect(Date.now() - t).toBeLessThan(2000);
+    await useDb(set.room, env.DB);
+    expect((await set.conns[0]!.call(holdHeader(set.devices[0]!, "chat:1", 11, undefined, { line: true }) as any, bytesOf(1_000_000))).h.op).toBe("stored");
+  });
+  it("S-B: a hung registry report does not hold the lock either", async () => {
+    const set = await pairedOpenSet();
+    await inRoom(set.room, (r: any) => { r.registryTimeoutMs = 150; r.registry({ connected: true }); });
+    const never = () => new Promise<never>(() => {});
+    await useDb(set.room, { prepare: () => ({ bind: () => ({ run: never, first: never, all: never }) }), batch: never } as any);
+    const t = Date.now();
+    await set.conns[0]!.call({ op: "usage" });                                        // its settle step runs the report under the lock
+    await sleep(400);
+    await useDb(set.room, env.DB);
+    const r = await set.conns[0]!.call(holdHeader(set.devices[0]!, "chat:1", 1, undefined, { line: true }) as any, bytesOf(100));
+    expect(r.h.op).toBe("stored");
+    expect(Date.now() - t).toBeLessThan(3000);
+  });
+  it("S-C: a reservation write that times out and commits LATE is healed by the alarm (the registry ends up equal to the object)", async () => {
+    const set = await pairedOpenSet();
+    await fillToFloor(set);
+    await inRoom(set.room, (r: any) => { r.registryTimeoutMs = 100; });
+    const late = { prepare: (sql: string) => { const st = env.DB.prepare(sql); const wrap = (b: any, name: "run" | "first" | "all") => async () => { if (/^UPDATE mesh_rooms SET bytes = \?1/.test(sql)) { await sleep(400); } return b[name](); }; return { bind: (...a: any[]) => { const b = st.bind(...a); return { run: wrap(b, "run"), first: wrap(b, "first"), all: wrap(b, "all") }; } }; }, batch: async (x: any) => env.DB.batch(x) } as any;
+    await useDb(set.room, late);
+    const r = await set.conns[0]!.call(holdHeader(set.devices[0]!, "chat:1", 11, undefined, { line: true }) as any, bytesOf(1_000_000));
+    expect(r.h).toMatchObject({ op: "refused", reason: "registry-unavailable" });
+    expect(await inRoom(set.room, (x: any) => x.metaNum("reserve_dirty", 0))).toBe(1);
+    await sleep(700);                                                                    // the late write lands: the registry now holds a chunk the object does not believe in
+    expect(await roomBytes(set.room)).toBe(8 * 1024 * 1024);
+    await useDb(set.room, env.DB);
+    await inRoom(set.room, (x) => { const base = Date.now(); x.now = () => base + 11 * 60_000; });
+    await inRoom(set.room, (x) => x.alarm());
+    expect(await roomBytes(set.room)).toBe(0);                                           // healed: the hold was never stored, so nothing stays reserved
+    expect(await totalBytes()).toBe(0);
+    expect(await inRoom(set.room, (x: any) => x.metaNum("reserve_dirty", 0))).toBe(0);
+  });
+  it("S-D: while a small remainder is waiting for the trailing alarm, messages make no stored write for it", async () => {
+    const set = await pairedOpenSet();
+    await fillToFloor(set);
+    await set.conns[0]!.call(holdHeader(set.devices[0]!, "chat:1", 11, undefined, { line: true }) as any, bytesOf(1_000_000));   // reserves one chunk
+    // free a little (less than a chunk), leaving a remainder
+    await inRoom(set.room, (r: any) => { r.sql.exec("DELETE FROM frames WHERE seq>9"); r.sql.exec("UPDATE groups SET bytes=bytes-2000000"); r.metaSet("total_bytes", 8_000_000); });
+    await set.conns[0]!.call({ op: "usage" });                                         // first message after: records the due time once
+    const writes: string[] = [];
+    await inRoom(set.room, (r: any) => { const orig = r.metaSet.bind(r); r.metaSet = (k: string, v: any) => { writes.push(k); return orig(k, v); }; });
+    for (let i = 0; i < 10; i++) await set.conns[0]!.call({ op: "usage" });
+    expect(writes).toEqual([]);
+  });
+  it("a missing totals row on a reservation reads as a temporary fault, never 'relay full' (and is repaired)", async () => {
+    const set = await pairedOpenSet();
+    await fillToFloor(set);
+    await env.DB.prepare("DELETE FROM mesh_totals").run();
+    const r = await set.conns[0]!.call(holdHeader(set.devices[0]!, "chat:1", 11, undefined, { line: true }) as any, bytesOf(1_000_000));
+    expect(r.h).toMatchObject({ op: "refused", reason: "registry-unavailable" });
+    expect(await env.DB.prepare("SELECT COUNT(*) n FROM mesh_totals").first<any>()).toMatchObject({ n: 1 });
+    expect((await set.conns[0]!.call(holdHeader(set.devices[0]!, "chat:1", 11, undefined, { line: true }) as any, bytesOf(1_000_000))).h.op).toBe("stored");
   });
 });
