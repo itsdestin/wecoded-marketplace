@@ -9,6 +9,8 @@
 // WHY THIS RUNS BEFORE THE HONO ROUTER (same reason as the games rooms in index.ts): the CORS
 // middleware would try to add headers to a WebSocket (101) response, which is immutable.
 import type { Env } from "../types";
+import { meetLive, roomRegistered, touchRoom } from "./registry";
+import { meshCount } from "./metrics";
 import { CLOSE_VERSION_REFUSED, MEET_HEX, MESH_MIN_PROTOCOL_VERSION, MESH_PROTOCOL_VERSION, ROOM_HEX, isHex } from "./protocol";
 
 const PATH = /^\/mesh\/relay\/([^/]+)$/;
@@ -17,18 +19,18 @@ const PATH = /^\/mesh\/relay\/([^/]+)$/;
  *  room", so a typo or a dropped variable silently turned a locked-down test relay into a public one.
  *    "off"        nothing is reachable.
  *    "allowlist"  only rooms named in MESH_ALLOWED_ROOMS; empty or missing list = NO room (fails closed).
- *    "open"       the public relay. NOT IMPLEMENTED: it needs a global set/byte ceiling and a Worker-side proof of
- *                 key before an object is created (see the review's "Before the public"). It is refused here, so it
- *                 cannot be switched on by accident; it behaves exactly like "off".
+ *    "open"       the PUBLIC relay: any set may use it, but only after it was created through src/mesh/create.ts (proof of
+ *                 key + proof-of-work + per-address and global limits) and so is listed in the D1 registry. Needs its own
+ *                 rate-limit bindings and MESH_CHALLENGE_SECRET; without them it refuses (fails closed). Production keeps "off".
  *    "test-open"  any well-formed room, no limiter required. Set ONLY in [env.test] (a test pins that production
  *                 config never contains it); the suite needs fresh random rooms.
  *  A missing mode is "allowlist" (closed with an empty list); any other word is "off". */
-export type MeshMode = "off" | "allowlist" | "test-open";
+export type MeshMode = "off" | "allowlist" | "open" | "test-open";
 export function meshMode(env: Pick<Env, "MESH_RELAY_MODE">): MeshMode {
   const raw = env.MESH_RELAY_MODE;
   if (raw === undefined) return "allowlist";
-  if (raw === "allowlist" || raw === "test-open") return raw;
-  return "off"; // includes "off", "open" (refused for now) and every typo
+  if (raw === "allowlist" || raw === "open" || raw === "test-open") return raw;
+  return "off"; // includes "off" and every typo
 }
 
 export function meshRelayEnabled(env: Pick<Env, "MESH_RELAY_ENABLED" | "MESH_RELAY_MODE">): boolean {
@@ -39,6 +41,7 @@ export function meshRelayEnabled(env: Pick<Env, "MESH_RELAY_ENABLED" | "MESH_REL
 export function roomAllowed(env: Pick<Env, "MESH_ALLOWED_ROOMS" | "MESH_RELAY_MODE">, room: string): boolean {
   const mode = meshMode(env);
   if (mode === "test-open") return true;
+  if (mode === "open") return false; // "open" is decided by the registry (async), see handleMeshRelayRequest
   if (mode !== "allowlist") return false;
   const list = (env.MESH_ALLOWED_ROOMS ?? "").split(",").map((s) => s.trim()).filter(Boolean);
   return list.includes(room);
@@ -55,6 +58,12 @@ export async function limiterAllows(limiter: RelayLimiter | undefined, mode: Mes
   try { return (await limiter.limit({ key })).success ? "ok" : "limited"; } catch { return "unavailable"; }
 }
 
+/** Which limiter guards connections. WHY: public mode has its OWN bindings (never the analytics one); the earlier modes keep the
+ *  analytics binding so their behaviour and tests are unchanged. A missing binding in public mode refuses (limiterAllows fails closed). */
+export function upgradeLimiter(env: Env, mode: MeshMode): RelayLimiter | undefined {
+  return (mode === "open" ? env.MESH_RATE_LIMITER : env.EVENT_RATE_LIMITER) as RelayLimiter | undefined;
+}
+
 /** Returns a Response when the request is a relay request this module owns, or null to fall through to
  *  the normal router (which then answers 404 exactly as for any unknown path). */
 export async function handleMeshRelayRequest(req: Request, env: Env): Promise<Response | null> {
@@ -67,7 +76,18 @@ export async function handleMeshRelayRequest(req: Request, env: Env): Promise<Re
   // A malformed or unlisted room is indistinguishable from "no such path": no oracle, no object. This check is
   // the gate that keeps strangers from ever creating an object (the Worker cannot verify a signature for an existing
   // room without the object, so the allow-list is what stands in front of it).
-  if (!isHex(room, ROOM_HEX) || !roomAllowed(env, room)) return null;
+  if (!isHex(room, ROOM_HEX)) return null;
+  const mode = meshMode(env);
+  const ip = req.headers.get("CF-Connecting-IP") ?? "";
+  if (mode === "open") {
+    // Public mode: the per-address limit comes FIRST (it answers the same for every room, so it reveals nothing), so a flood of
+    // guessed room ids cannot become a flood of database reads. Then the registry decides: an unlisted room is a plain 404 and
+    // creates no object. WHY fail closed: if the registry cannot be read, nobody is let through to an object.
+    const g = await limiterAllows(upgradeLimiter(env, mode), mode, `mesh-relay:upgrade:${ip || "unknown"}`);
+    if (g === "limited") { meshCount(env, "refusal", "rate-limited"); return new Response("too many connections from this address", { status: 429 }); }
+    if (g === "unavailable") { meshCount(env, "refusal", "unavailable"); return new Response("relay unavailable", { status: 503 }); }
+    try { if (!(await roomRegistered(env, room))) return null; } catch { meshCount(env, "refusal", "unavailable"); return new Response("relay unavailable", { status: 503 }); }
+  } else if (!roomAllowed(env, room)) return null;
   if (req.method !== "GET" || req.headers.get("Upgrade")?.toLowerCase() !== "websocket") {
     return new Response("expected a websocket upgrade", { status: 426 });
   }
@@ -85,10 +105,14 @@ export async function handleMeshRelayRequest(req: Request, env: Env): Promise<Re
   }
 
   // Per-address limit on EVERY upgrade, before any object is created or woken (finding 4). Unlisted rooms never get here.
-  const ip = req.headers.get("CF-Connecting-IP") ?? "";
-  const gate = await limiterAllows(env.EVENT_RATE_LIMITER as RelayLimiter | undefined, meshMode(env), `mesh-relay:upgrade:${ip || "unknown"}`);
-  if (gate === "limited") return new Response("too many connections from this address", { status: 429 });
-  if (gate === "unavailable") return new Response("relay unavailable", { status: 503 });
+  if (mode !== "open") { // open mode charged the limiter above, before the registry read
+    const gate = await limiterAllows(upgradeLimiter(env, mode), mode, `mesh-relay:upgrade:${ip || "unknown"}`);
+    if (gate === "limited") return new Response("too many connections from this address", { status: 429 });
+    if (gate === "unavailable") return new Response("relay unavailable", { status: 503 });
+  } else {
+    try { await touchRoom(env, room, Date.now()); } catch { /* bookkeeping only */ }
+    meshCount(env, "connection");
+  }
 
   const stub = env.MESH_RELAY.get(env.MESH_RELAY.idFromName(room));
   const fwd = new Request("https://mesh-relay.internal/connect", req);
@@ -134,9 +158,16 @@ export async function handleMeshMeetRequest(req: Request, env: Env): Promise<Res
   if (!(v >= MESH_MIN_PROTOCOL_VERSION && v <= MESH_PROTOCOL_VERSION)) return null; // a refused version reveals nothing and creates nothing
   const mode = meshMode(env);
   const ip = req.headers.get("CF-Connecting-IP") ?? "";
-  const gate = await limiterAllows(env.EVENT_RATE_LIMITER as RelayLimiter | undefined, mode, `mesh-meet:${ip || "unknown"}`);
+  const gate = await limiterAllows(upgradeLimiter(env, mode), mode, `mesh-meet:${ip || "unknown"}`);
   if (gate === "limited") return new Response("too many connections from this address", { status: 429 });
   if (gate === "unavailable") return new Response("relay unavailable", { status: 503 });
+  if (mode === "open") {
+    // WHY the registry and not the rooms: the member's room recorded the meeting id here when it opened it (relay-room.ts meetOpen),
+    // so one read answers "was this opened by a real member, still live?" with no object touched, however many sets exist.
+    let live = false;
+    try { live = await meetLive(env, id, Date.now()); } catch { return new Response("relay unavailable", { status: 503 }); }
+    if (!live) return null;
+  }
   if (mode === "allowlist") {
     let opened = false;
     for (const room of allowedRoomList(env)) {

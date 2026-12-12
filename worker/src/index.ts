@@ -23,7 +23,9 @@ import { saveDailyTotals } from "./admin/daily-totals";
 import { routePartykitRequest } from "partyserver";
 import { securityRoutes } from "./security/routes";
 import { isRoomCode, redeemTicket } from "./games/tickets";
-import { checkAlarms, sendAlarms } from "./security/alarms";
+import { checkAlarms, sendAlarms, type Alarm } from "./security/alarms";
+import { handleMeshCreateRequest } from "./mesh/create";
+import { meshHourly } from "./mesh/hourly";
 import { handleMeshMeetRequest, handleMeshRelayRequest } from "./mesh/routes";
 
 const app = new Hono<HonoEnv>();
@@ -233,6 +235,11 @@ export default {
       if (res) return res;
     }
     // Pairing meeting point: same flag and gating (src/mesh/routes.ts handleMeshMeetRequest).
+    // Public-mode set creation (challenge + proof): null unless the relay is enabled in "open" mode.
+    if (new URL(req.url).pathname.startsWith("/mesh/create")) {
+      const res = await handleMeshCreateRequest(req, env);
+      if (res) return res;
+    }
     if (new URL(req.url).pathname.startsWith("/mesh/meet/")) {
       const res = await handleMeshMeetRequest(req, env);
       if (res) return res;
@@ -243,7 +250,12 @@ export default {
     // WHY (security apparatus, 2026-11): the hourly trigger only runs the attack alarms
     // (src/security/alarms.ts); the daily trigger keeps doing maintenance as before.
     if (event.cron === HOURLY_ALARM_CRON) {
-      const alarms = await checkAlarms(env, Math.floor(Date.now() / 1000));
+      // Public relay housekeeping (no-op unless the relay is on in "open" mode): drop registry rows that never connected, ask idle sets to
+      // erase, forget expired meetings, and publish the counters. Its own catch: a failed sweep must not silence the attack alarms.
+      let meshAlarms: Alarm[] = [];
+      try { meshAlarms = await meshHourly(env, Date.now()); }
+      catch (e) { console.error("mesh hourly sweep failed:", e instanceof Error ? e.message : String(e)); }
+      const alarms = [...(await checkAlarms(env, Math.floor(Date.now() / 1000))), ...meshAlarms];
       await sendAlarms(env, alarms);
       return;
     }

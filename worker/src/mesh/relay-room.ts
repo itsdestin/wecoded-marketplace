@@ -33,6 +33,8 @@ import {
 } from "./protocol";
 import { deviceIdFor, isEd25519Point, randomHex, relayAuthMessage, roomIdFor, rosterStatementMessage, verifyEd25519 } from "./auth";
 import { limiterAllows, meshMode, type MeshMode } from "./routes";
+import { UNPAIRED_IDLE_ERASE_MS, forgetRoom, recordMeet, reportRoom } from "./registry";
+import { meshCount } from "./metrics";
 
 /** The only logging in the relay. Event name + 8-character room prefix, nothing else. */
 function meshLog(event: string, room: string | null): void {
@@ -209,6 +211,7 @@ export class MeshRelayRoom {
     const kind = request.headers.get("X-Mesh-Kind");
     if (kind === "meet-create") return await this.meetCreate(request);
     if (kind === "meet-check") return this.meetCheck(request.headers.get("X-Mesh-Meet") ?? "");
+    if (kind === "purge-check") return await this.purgeCheck();
     if (kind === "meet-gone") return this.meetGone(request.headers.get("X-Mesh-Meet") ?? "");
     if (request.headers.get("Upgrade")?.toLowerCase() !== "websocket") return new Response("expected websocket", { status: 426 });
     if (kind === "meet") return await this.meetConnect();
@@ -359,6 +362,8 @@ export class MeshRelayRoom {
       // WHY only the error NAME: a database error message can quote the values it choked on.
       meshLog(`handler-error:${e instanceof Error ? e.name : "unknown"}`, this.metaText("room"));
       this.close(ws, 1011, "relay error");
+    } finally {
+      await this.flushRegistry(); // registry bookkeeping queued by the handler above (awaited here: no unawaited work after a message)
     }
   }
 
@@ -439,8 +444,12 @@ export class MeshRelayRoom {
       // Per-address cap on creating sets (T7 abuse protection 3), checked only after the signature is good.
       // WHY fail CLOSED (finding 4): the old code skipped the check when the limiter or the address was missing and
       // let a limiter error through. Now only test-open mode (the test suite) may create a set without a working limiter.
-      const gate = await limiterAllows(a.ip ? this.createLimiter : undefined, this.mode, `mesh-relay:create:${a.ip || "unknown"}`);
-      if (gate !== "ok") return fail("rate-limited", CLOSE_TOO_FAST, "too many new sets from this address");
+      // WHY skipped in public ("open") mode: the set had to pass the creation limiter, the proof and the ceilings at src/mesh/create.ts to be
+      // listed at all, so charging a second token here would only punish a user who just created a set.
+      if (this.mode !== "open") {
+        const gate = await limiterAllows(a.ip ? this.createLimiter : undefined, this.mode, `mesh-relay:create:${a.ip || "unknown"}`);
+        if (gate !== "ok") return fail("rate-limited", CLOSE_TOO_FAST, "too many new sets from this address");
+      }
       // WHY re-checked: the awaits above let another connection register first; commit only if still empty.
       if (this.rosterRowCount() > 0) return fail("refused", CLOSE_AUTH_FAILED, "refused");
       const now = this.now();
@@ -448,6 +457,7 @@ export class MeshRelayRoom {
       this.metaSet("room", a.room);
       this.metaSet("last_connect", now);
       created = true;
+      this.registry({ connected: true });
     }
 
     ws.serializeAttachment({ ...a, authed: true, dev, nonce: null, ip: "" } satisfies Att);
@@ -546,6 +556,7 @@ export class MeshRelayRoom {
     this.q(`UPDATE groups SET next_seq=?, bytes=bytes+?, last_touch=?, last_writer=?, last_line_at=CASE WHEN ? THEN ? ELSE last_line_at END WHERE g=?`,
       seq + 1, size, now, a.dev, isLine ? 1 : 0, now, g);
     this.metaSet("total_bytes", this.totalBytes() + size);
+    this.reportBytes(now);
     this.noteSender(a.dev, session, n, now, !sender);
     this.send(ws, { op: "stored", ...idf, g, seq, fill: this.fillOf(this.totalBytes()) });
     // Doorbell: tell the OTHER connected members something is waiting, so they fetch now instead of at their next
@@ -800,7 +811,7 @@ export class MeshRelayRoom {
       this.recordEntry(entry, signer, kind, target, seen);
       this.recordStatement({ kind, signer, target, targetKey, entry, seen, at: h.at, sig: h.sig });
       // The second device lifts the pre-pairing allowance to the full ceiling (T7 abuse protection 1).
-      if (this.activeDevices().length >= 2) this.metaSet("paired", 1);
+      if (this.activeDevices().length >= 2) { this.metaSet("paired", 1); this.registry({ paired: true, bytes: this.totalBytes() }); }
       this.broadcast({ op: "roster-changed", change: "added", dev: target }, { exceptDev: a.dev });
       return this.send(ws, { op: "ok", ...idf, dev: target } as object);
     }
@@ -895,6 +906,9 @@ export class MeshRelayRoom {
       if (res.ok) ticket = String(((await res.json()) as { ticket?: string }).ticket ?? "") || null;
     } catch { ticket = null; }
     if (!ticket) { this.q(`DELETE FROM meets WHERE m=?`, h.m); return void this.send(ws, { op: "refused", ...idf, reason: "meeting-exists" }); }
+    // Public mode: let the front door find this meeting in the registry (one read, no room asked). If it cannot be written the
+    // meeting is simply unreachable and the member retries; nothing else depends on it.
+    if (this.mode === "open") await recordMeet(this.env, h.m as string, now + MEET_LIFETIME_MS);
     this.send(ws, { op: "meet-opened", ...idf, m: h.m, ticket, ttlMs: MEET_LIFETIME_MS });
   }
   /** Answered to the front door in allowlist mode: "did one of YOUR members open this meeting, and is it still live?" */
@@ -1070,6 +1084,43 @@ export class MeshRelayRoom {
     if (cur === null || cur > at) await this.state.storage.setAlarm(at);
   }
 
+  /** How long a set may sit untouched before it is erased. WHY only in public mode: the earlier modes keep the one 90-day rule
+   *  (their tests and the allow-listed rig rely on it); in public mode a set that never got a second device is erased after 7 days. */
+  private idleLimit(): number {
+    return this.mode === "open" && this.metaNum("paired") !== 1 ? UNPAIRED_IDLE_ERASE_MS : SET_IDLE_ERASE_MS;
+  }
+  // Registry bookkeeping (public mode only). Not state: forgotten on hibernation, which only means one extra write later.
+  private lastReport = 0;
+  private lastReportedBytes = -1;
+  private queued: { connected?: boolean; paired?: boolean; bytes?: number } = {};
+  private registry(f: { connected?: boolean; paired?: boolean; bytes?: number }): void {
+    if (this.mode === "open") this.queued = { ...this.queued, ...f };
+  }
+  private async flushRegistry(): Promise<void> {
+    const f = this.queued, room = this.metaText("room");
+    this.queued = {};
+    if (this.mode !== "open" || !room || Object.keys(f).length === 0) return;
+    await reportRoom(this.env, room, f, this.now());
+  }
+  /** At most one registry write per ten minutes per busy set, and none when the size has not changed. */
+  private reportBytes(now: number, force = false): void {
+    if (this.mode !== "open") return;
+    const bytes = this.totalBytes();
+    if (bytes === this.lastReportedBytes || (!force && now - this.lastReport < 600_000)) return;
+    this.lastReport = now; this.lastReportedBytes = bytes;
+    this.registry({ bytes });
+  }
+  /** The hourly sweep's question (src/mesh/registry.ts): "by YOUR clock, are you idle past your limit?" Answers "gone" (erased now, or nothing here
+   *  to keep) or "alive". WHY the object decides: its own last_connect and live sockets are the truth; the registry's last_seen is only a hint. */
+  private async purgeCheck(): Promise<Response> {
+    this.ensureInit();
+    const now = this.now();
+    if (this.rosterRowCount() === 0) { await this.abandonAsync(); return new Response("gone"); }
+    if (this.authedSockets().length > 0) return new Response("alive");
+    if (now - this.metaNum("last_connect", now) > this.idleLimit()) { await this.eraseAsync(); return new Response("gone"); }
+    return new Response("alive");
+  }
+
   async alarm(): Promise<void> {
     this.ensureInit();
     const now = this.now();
@@ -1097,7 +1148,9 @@ export class MeshRelayRoom {
     // 3. WHY a live socket counts as activity (finding 3): last_connect is only written when a device authenticates, so a
     //    device that stayed connected for 90 days looked idle and the whole set was erased under its open socket.
     if (this.authedSockets().length > 0) this.metaSet("last_connect", now);
-    if (now - this.metaNum("last_connect", now) > SET_IDLE_ERASE_MS) return void (await this.eraseAsync());
+    if (now - this.metaNum("last_connect", now) > this.idleLimit()) return void (await this.eraseAsync());
+    this.reportBytes(now, true); // an alarm wake is a free moment to refresh the registry's byte count
+    await this.flushRegistry();
     for (const o of this.q(`SELECT g FROM groups WHERE bytes>0 AND has_line=1 AND last_line_at<?`, now - GROUP_TTL_MS)) {
       const through = this.emptyGroup(String(o.g));
       this.broadcast({ op: "released", g: String(o.g), throughSeq: through });
@@ -1116,7 +1169,7 @@ export class MeshRelayRoom {
     const oldestControl = this.q(`SELECT min(f.t) m FROM frames f JOIN groups gr ON gr.g=f.g WHERE gr.has_line=0`)[0]!.m;
     // Next wake: the oldest remaining group's expiry, an unauthenticated deadline, or the 90-day idle check, whichever is sooner.
     const oldest = this.q(`SELECT min(last_line_at) m FROM groups WHERE bytes>0 AND has_line=1`)[0]!.m;
-    const idleAt = this.metaNum("last_connect", now) + SET_IDLE_ERASE_MS;
+    const idleAt = this.metaNum("last_connect", now) + this.idleLimit();
     const next = Math.min(oldest === null ? Infinity : Number(oldest) + GROUP_TTL_MS, oldestControl === null ? Infinity : Number(oldestControl) + CONTROL_FRAME_TTL_MS + 1, idleAt, nextUnauth ?? Infinity);
     await this.state.storage.setAlarm(this.now() + Math.max(nextUnauth !== null ? 1000 : 60_000, next - now));
   }
@@ -1125,6 +1178,7 @@ export class MeshRelayRoom {
    *  `emptied` (every device removed) also leaves a one-row tombstone so the same key cannot re-create the room (finding 7);
    *  an idle (90-day) erase leaves none, because then the owner's own key legitimately starts a new set. */
   async eraseAsync(why: "idle" | "emptied" = "idle"): Promise<void> {
+    const room = this.metaText("room"); // read BEFORE deleteAll: the registry row goes with the set
     for (const w of this.state.getWebSockets()) this.close(w, CLOSE_SET_ERASED, "set erased");
     // WHY the removed devices' ids outlive an idle erase (white-hat/standards review F-2, threat model R-6): the room name is derived from the FIRST device's
     // key, so once the room is empty that key alone could start it again, even if that device had been removed. Only ids are kept (no keys, no frames).
@@ -1136,6 +1190,7 @@ export class MeshRelayRoom {
     if (banned.length) this.metaSet("banned", JSON.stringify(banned));
     if (why === "emptied") this.metaSet("retired", 1);
     meshLog("erased", null);
+    if (this.mode === "open") { meshCount(this.env, "erase", why); if (room) await forgetRoom(this.env, room); }
   }
 
   /** An object nobody registered a device in: wipes storage completely and does NOT rebuild the tables, so it holds

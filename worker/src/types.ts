@@ -22,6 +22,15 @@ export interface Env {
   // Explicit relay mode: "off" | "allowlist" (default when unset) | "open" (NOT implemented: treated as off) | "test-open"
   // (tests only: any valid room, no limiter required). See src/mesh/routes.ts meshMode().
   MESH_RELAY_MODE?: string;
+  // Public ("open") mode only (src/mesh/create.ts, registry.ts). Secret for the stateless creation challenge (set as a Worker secret,
+  // 16+ characters; without it nobody can create a set). Ceilings on NEW sets and the proof-of-work difficulty are optional overrides.
+  MESH_CHALLENGE_SECRET?: string;
+  MESH_MAX_SETS?: string;
+  MESH_MAX_BYTES?: string;
+  MESH_POW_BITS?: string;
+  // The relay's own rate-limit bindings (not the analytics one): connections / meetings, and set creation.
+  MESH_RATE_LIMITER?: RateLimit;
+  MESH_CREATE_LIMITER?: RateLimit;
   // Optional: omitted in [env.test] (vitest-pool-workers can't resolve AE binding).
   // All callers must use env.APP_ANALYTICS?.writeDataPoint() to stay test-safe.
   APP_ANALYTICS?: AnalyticsEngineDataset;

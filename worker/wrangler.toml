@@ -55,6 +55,24 @@ type = "ratelimit"
 namespace_id = "1031"
 simple = { limit = 20, period = 60 }
 
+# Mesh relay's OWN limiters (public mode only; inert while MESH_RELAY_MODE = "off"). WHY separate from the analytics one: a busy
+# analytics day must not lock people out of their devices, and relay traffic must not eat the analytics allowance.
+# OWNER ACTION: namespace_id is just a unique number in this account's rate-limit namespaces; 1032/1033 must not already be used by
+# another Worker in the account (1031 is the analytics one above).
+#   MESH_RATE_LIMITER   every relay connection and pairing meeting, per address: 60 a minute (one device reconnecting, plus a few).
+#   MESH_CREATE_LIMITER set creation and its challenge, per address: 6 a minute (a create costs two tokens, so 3 sets a minute).
+[[unsafe.bindings]]
+name = "MESH_RATE_LIMITER"
+type = "ratelimit"
+namespace_id = "1032"
+simple = { limit = 60, period = 60 }
+
+[[unsafe.bindings]]
+name = "MESH_CREATE_LIMITER"
+type = "ratelimit"
+namespace_id = "1033"
+simple = { limit = 6, period = 60 }
+
 [durable_objects]
 bindings = [
   { name = "PRESENCE", class_name = "PresenceRoom" },
@@ -105,8 +123,10 @@ CATALOG_ENABLED = "1"
 # this value). With "0" every /mesh/relay/* path is a plain 404 and no Durable Object is created.
 MESH_RELAY_ENABLED = "0"
 # Second, independent switch (review 2026-11-14): "off" here too. Valid words: "off", "allowlist" (only rooms in
-# MESH_ALLOWED_ROOMS; an empty list admits NOTHING), "test-open" (tests only). "open" is NOT implemented and is
-# refused. Never put "test-open" in this production section (test/mesh-relay-gate.test.ts pins it).
+# MESH_ALLOWED_ROOMS; an empty list admits NOTHING), "open" (the PUBLIC relay: needs the secret MESH_CHALLENGE_SECRET, the two
+# MESH_* limiters above and the D1 registry; do not set before the owner has done those), "test-open" (tests only). Never put
+# "test-open" in this production section (test/mesh-relay-gate.test.ts pins it). Optional overrides, normally unset:
+# MESH_MAX_SETS (default 10000), MESH_MAX_BYTES (default 100 GiB), MESH_POW_BITS (default 18).
 MESH_RELAY_MODE = "off"
 # WHY: owner authorized activation after enabling the edge rate-limit rule.
 # Signing remains a CI-provisioned secret, never a public [vars] placeholder.
@@ -169,6 +189,18 @@ binding = "CATALOG_KV"
 id = "a635a913ae8448bba50d63372afb13a1"
 preview_id = "82814d7e798b4764b973d3775555ac19"
 
+[[env.test.unsafe.bindings]]
+name = "MESH_RATE_LIMITER"
+type = "ratelimit"
+namespace_id = "1032"
+simple = { limit = 60, period = 60 }
+
+[[env.test.unsafe.bindings]]
+name = "MESH_CREATE_LIMITER"
+type = "ratelimit"
+namespace_id = "1033"
+simple = { limit = 6, period = 60 }
+
 [env.test.vars]
 GH_CLIENT_ID = "test"
 GH_CLIENT_SECRET = "test"
@@ -211,6 +243,10 @@ REQUIRE_LOOPBACK_SIGNIN = "0"
 MESH_RELAY_ENABLED = "1"
 # Tests use fresh random rooms and have no rate-limit binding, so they run in "test-open" (production is "off").
 MESH_RELAY_MODE = "test-open"
+# A test-only value (not a secret) so public-mode tests can sign challenges; production gets the real one as a Worker secret.
+MESH_CHALLENGE_SECRET = "test-only-mesh-challenge-secret"
+# Cheap proof-of-work in tests (the real default is 18 bits).
+MESH_POW_BITS = "8"
 
 # Production runtime config: GH_CLIENT_ID, GH_CLIENT_SECRET, and ADMIN_USER_IDS
 # are injected as secrets by CI (see .github/workflows/worker-deploy.yml).
