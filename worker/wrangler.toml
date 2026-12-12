@@ -55,6 +55,17 @@ type = "ratelimit"
 namespace_id = "1031"
 simple = { limit = 20, period = 60 }
 
+# ======================== DEPLOY RISK, READ BEFORE MERGING THIS BRANCH (review S7) ========================
+# This Worker deploys AUTOMATICALLY from master. The two [[unsafe.bindings]] below (MESH_RATE_LIMITER, MESH_CREATE_LIMITER) are new account
+# resources. If the account rejects them (an unavailable or already-used namespace_id, or a plan that lacks the feature), the deploy FAILS and
+# blocks EVERY other Worker fix, sign-in and marketplace included. Before merging, the owner must confirm in the Cloudflare account that:
+#   1. namespace_id 1032 and 1033 are not used by any other Worker (1031 is the analytics limiter);
+#   2. rate-limit bindings are available on this plan (EVENT_RATE_LIMITER already works, so very likely yes);
+#   3. migrations 0013 and 0014 (D1 tables mesh_rooms, mesh_totals, mesh_meets and their triggers) are acceptable to run on the production database
+#      (they only add tables; nothing else changes while MESH_RELAY_MODE = "off");
+#   4. the [observability.logs] invocation_logs = false line near the end of this file is wanted (it affects every route).
+# Safest path: merge this branch with the two bindings removed, deploy, and add them in a second change once 1 to 4 are confirmed.
+# ============================================================================================================
 # Mesh relay's OWN limiters (public mode only; inert while MESH_RELAY_MODE = "off"). WHY separate from the analytics one: a busy
 # analytics day must not lock people out of their devices, and relay traffic must not eat the analytics allowance.
 # OWNER ACTION: namespace_id is just a unique number in this account's rate-limit namespaces; 1032/1033 must not already be used by
@@ -126,7 +137,7 @@ MESH_RELAY_ENABLED = "0"
 # MESH_ALLOWED_ROOMS; an empty list admits NOTHING), "open" (the PUBLIC relay: needs the secret MESH_CHALLENGE_SECRET, the two
 # MESH_* limiters above and the D1 registry; do not set before the owner has done those), "test-open" (tests only). Never put
 # "test-open" in this production section (test/mesh-relay-gate.test.ts pins it). Optional overrides, normally unset:
-# MESH_MAX_SETS (default 10000), MESH_MAX_BYTES (default 100 GiB), MESH_POW_BITS (default 18).
+# MESH_MAX_SETS (default 10000), MESH_MAX_BYTES (default 100 GiB), MESH_POW_BITS (default 22), MESH_MAX_CREATES_PER_HOUR (default 120).
 MESH_RELAY_MODE = "off"
 # WHY: owner authorized activation after enabling the edge rate-limit rule.
 # Signing remains a CI-provisioned secret, never a public [vars] placeholder.
@@ -255,3 +266,9 @@ MESH_POW_BITS = "8"
 
 [observability]
 enabled = true
+# Review S5: the platform's automatic per-request "invocation" log line carries the URL path, which for the relay is a person's room id. Turned
+# off for the whole Worker (the option is per Worker, not per route; key checked in wrangler's config-schema.json: observability.logs.invocation_logs).
+# Our own console.error lines and traces are unaffected. OWNER: this also stops invocation lines for every other route.
+[observability.logs]
+enabled = true
+invocation_logs = false

@@ -9,7 +9,7 @@
 // WHY THIS RUNS BEFORE THE HONO ROUTER (same reason as the games rooms in index.ts): the CORS
 // middleware would try to add headers to a WebSocket (101) response, which is immutable.
 import type { Env } from "../types";
-import { meetLive, roomRegistered, touchRoom } from "./registry";
+import { meetLive, touchRegistered } from "./registry";
 import { meshCount } from "./metrics";
 import { CLOSE_VERSION_REFUSED, MEET_HEX, MESH_MIN_PROTOCOL_VERSION, MESH_PROTOCOL_VERSION, ROOM_HEX, isHex } from "./protocol";
 
@@ -58,6 +58,48 @@ export async function limiterAllows(limiter: RelayLimiter | undefined, mode: Mes
   try { return (await limiter.limit({ key })).success ? "ok" : "limited"; } catch { return "unavailable"; }
 }
 
+/** The key a rate limit is counted under for one caller. IPv4: the address. IPv6: the /64 (the first four groups), because a single home or
+ *  attacker routinely holds a whole /64 and could otherwise rotate through 2^64 "different" addresses (review M1b). An IPv4-mapped IPv6 address
+ *  (::ffff:a.b.c.d) is keyed as the IPv4 address. A missing or unreadable address shares one "unknown" bucket (strict, never open). */
+export function addressKey(ip: string | null | undefined): string {
+  const a = (ip ?? "").trim().toLowerCase();
+  if (!a) return "unknown";
+  if (!a.includes(":")) return a.slice(0, 15);
+  const mapped = /^::ffff:(\d{1,3}(?:\.\d{1,3}){3})$/.exec(a);
+  if (mapped) return mapped[1]!;
+  // Expand "::" so the first four groups can be read whatever the compression.
+  const [head, tail] = a.split("::") as [string, string | undefined];
+  const h = head ? head.split(":") : [];
+  const t = tail === undefined ? [] : tail ? tail.split(":") : [];
+  const groups = tail === undefined ? h : [...h, ...Array(Math.max(0, 8 - h.length - t.length)).fill("0"), ...t];
+  if (groups.length !== 8 || !groups.every((g) => /^[0-9a-f]{1,4}$/.test(g))) return "unknown";
+  return groups.slice(0, 4).map((g) => g.padStart(4, "0")).join(":") + "::/64";
+}
+
+/** Rooms recently CONFIRMED listed (per isolate, at most ten minutes). WHY (review S4): if the database errors, a live set must keep working
+ *  while a stranger still gets nothing: only a room this isolate has seen listed is let through, so a database outage cannot be used to wake
+ *  objects for made-up rooms. Bounded size: the oldest entries go first. */
+const listedCache = new Map<string, number>();
+const LISTED_CACHE_MS = 10 * 60_000;
+const LISTED_CACHE_MAX = 2000;
+function rememberListed(room: string, now: number): void {
+  listedCache.delete(room);
+  listedCache.set(room, now + LISTED_CACHE_MS);
+  if (listedCache.size > LISTED_CACHE_MAX) listedCache.delete(listedCache.keys().next().value as string);
+}
+/** true = listed, false = not listed, "unavailable" = the database could not say and this isolate has no recent confirmation. */
+async function listed(env: Env, room: string): Promise<boolean | "unavailable"> {
+  const now = Date.now();
+  try {
+    if (!(await touchRegistered(env, room, now))) { listedCache.delete(room); return false; }
+    rememberListed(room, now);
+    return true;
+  } catch {
+    return (listedCache.get(room) ?? 0) > now ? true : "unavailable";
+  }
+}
+export function _resetListedCacheForTests(): void { listedCache.clear(); }
+
 /** Which limiter guards connections. WHY: public mode has its OWN bindings (never the analytics one); the earlier modes keep the
  *  analytics binding so their behaviour and tests are unchanged. A missing binding in public mode refuses (limiterAllows fails closed). */
 export function upgradeLimiter(env: Env, mode: MeshMode): RelayLimiter | undefined {
@@ -78,15 +120,18 @@ export async function handleMeshRelayRequest(req: Request, env: Env): Promise<Re
   // room without the object, so the allow-list is what stands in front of it).
   if (!isHex(room, ROOM_HEX)) return null;
   const mode = meshMode(env);
-  const ip = req.headers.get("CF-Connecting-IP") ?? "";
+  // Public mode keys on the /64 (addressKey); the earlier modes keep the full address, exactly as before.
+  const ip = mode === "open" ? addressKey(req.headers.get("CF-Connecting-IP")) : (req.headers.get("CF-Connecting-IP") ?? "");
   if (mode === "open") {
     // Public mode: the per-address limit comes FIRST (it answers the same for every room, so it reveals nothing), so a flood of
     // guessed room ids cannot become a flood of database reads. Then the registry decides: an unlisted room is a plain 404 and
     // creates no object. WHY fail closed: if the registry cannot be read, nobody is let through to an object.
-    const g = await limiterAllows(upgradeLimiter(env, mode), mode, `mesh-relay:upgrade:${ip || "unknown"}`);
+    const g = await limiterAllows(upgradeLimiter(env, mode), mode, `mesh-relay:upgrade:${ip}`);
     if (g === "limited") { meshCount(env, "refusal", "rate-limited"); return new Response("too many connections from this address", { status: 429 }); }
     if (g === "unavailable") { meshCount(env, "refusal", "unavailable"); return new Response("relay unavailable", { status: 503 }); }
-    try { if (!(await roomRegistered(env, room))) return null; } catch { meshCount(env, "refusal", "unavailable"); return new Response("relay unavailable", { status: 503 }); }
+    const isListed = await listed(env, room);
+    if (isListed === "unavailable") { meshCount(env, "refusal", "unavailable"); return new Response("relay unavailable", { status: 503 }); }
+    if (!isListed) return null;
   } else if (!roomAllowed(env, room)) return null;
   if (req.method !== "GET" || req.headers.get("Upgrade")?.toLowerCase() !== "websocket") {
     return new Response("expected a websocket upgrade", { status: 426 });
@@ -110,7 +155,6 @@ export async function handleMeshRelayRequest(req: Request, env: Env): Promise<Re
     if (gate === "limited") return new Response("too many connections from this address", { status: 429 });
     if (gate === "unavailable") return new Response("relay unavailable", { status: 503 });
   } else {
-    try { await touchRoom(env, room, Date.now()); } catch { /* bookkeeping only */ }
     meshCount(env, "connection");
   }
 
@@ -157,7 +201,7 @@ export async function handleMeshMeetRequest(req: Request, env: Env): Promise<Res
   const v = vRaw !== null && /^\d{1,6}$/.test(vRaw) ? Number(vRaw) : NaN;
   if (!(v >= MESH_MIN_PROTOCOL_VERSION && v <= MESH_PROTOCOL_VERSION)) return null; // a refused version reveals nothing and creates nothing
   const mode = meshMode(env);
-  const ip = req.headers.get("CF-Connecting-IP") ?? "";
+  const ip = mode === "open" ? addressKey(req.headers.get("CF-Connecting-IP")) : (req.headers.get("CF-Connecting-IP") ?? "");
   const gate = await limiterAllows(upgradeLimiter(env, mode), mode, `mesh-meet:${ip || "unknown"}`);
   if (gate === "limited") return new Response("too many connections from this address", { status: 429 });
   if (gate === "unavailable") return new Response("relay unavailable", { status: 503 });

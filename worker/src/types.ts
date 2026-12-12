@@ -28,6 +28,7 @@ export interface Env {
   MESH_MAX_SETS?: string;
   MESH_MAX_BYTES?: string;
   MESH_POW_BITS?: string;
+  MESH_MAX_CREATES_PER_HOUR?: string;
   // The relay's own rate-limit bindings (not the analytics one): connections / meetings, and set creation.
   MESH_RATE_LIMITER?: RateLimit;
   MESH_CREATE_LIMITER?: RateLimit;

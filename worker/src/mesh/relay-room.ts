@@ -33,7 +33,7 @@ import {
 } from "./protocol";
 import { deviceIdFor, isEd25519Point, randomHex, relayAuthMessage, roomIdFor, rosterStatementMessage, verifyEd25519 } from "./auth";
 import { limiterAllows, meshMode, type MeshMode } from "./routes";
-import { UNPAIRED_IDLE_ERASE_MS, forgetRoom, recordMeet, reportRoom } from "./registry";
+import { PUBLIC_UNPAIRED_CAP_BYTES, UNPAIRED_IDLE_ERASE_MS, ceilings, forgetRoom, recordMeet, reportRoom } from "./registry";
 import { meshCount } from "./metrics";
 
 /** The only logging in the relay. Event name + 8-character room prefix, nothing else. */
@@ -92,6 +92,10 @@ function constantTimeEqual(a: string, b: string): boolean {
 
 export class MeshRelayRoom {
   private sql: SqlStorage;
+  // WHY (review S5): in public mode a log line must not carry any part of the room id (the platform keeps logs; a room id is a handle on a
+  // person's set). A random per-object tag, not derived from the id, still lets lines from one object be told apart.
+  private tag = randomHex(4);
+  private logTag(): string | null { return this.mode === "open" ? this.tag : this.metaText("room"); }
   // Not state: replaceable by tests, rebuilt from env on every construction.
   limits: MeshLimits = { setCap: SET_CAP_BYTES, prePairCap: PRE_PAIR_CAP_BYTES, maxGroups: MAX_GROUPS, maxFrame: MAX_FRAME_BYTES, outWindowBytes: OUT_WINDOW_BYTES,
     otherGroupBytes: OTHER_GROUP_MAX_BYTES, otherWriterBytes: OTHER_WRITER_MAX_BYTES, otherWriterFrames: OTHER_WRITER_MAX_FRAMES, rosterWriterBytes: ROSTER_WRITER_MAX_BYTES, rosterWriterFrames: ROSTER_WRITER_MAX_FRAMES };
@@ -190,7 +194,11 @@ export class MeshRelayRoom {
   private activeDevices(): string[] { return this.q(`SELECT dev FROM roster WHERE removed=0`).map((r) => String(r.dev)); }
 
   // ---------------------------------------------------------------- accounting
-  private cap(): number { return this.metaNum("paired") === 1 ? this.limits.setCap : this.limits.prePairCap; }
+  private cap(): number {
+    if (this.metaNum("paired") === 1) return this.limits.setCap;
+    // WHY 10 MiB in public mode: a set of one device has nobody to hand data to, so it needs only its roster frames; see the arithmetic in registry.ts.
+    return this.mode === "open" ? Math.min(this.limits.prePairCap, PUBLIC_UNPAIRED_CAP_BYTES) : this.limits.prePairCap;
+  }
   private fillOf(bytes: number): MeshFill {
     const cap = this.cap();
     if (bytes >= cap) return "full";
@@ -211,7 +219,8 @@ export class MeshRelayRoom {
     const kind = request.headers.get("X-Mesh-Kind");
     if (kind === "meet-create") return await this.meetCreate(request);
     if (kind === "meet-check") return this.meetCheck(request.headers.get("X-Mesh-Meet") ?? "");
-    if (kind === "purge-check") return await this.purgeCheck();
+    if (kind === "purge-check") return await this.purgeCheck(request);
+    if (kind === "relist-check") return await this.relistCheck();
     if (kind === "meet-gone") return this.meetGone(request.headers.get("X-Mesh-Meet") ?? "");
     if (request.headers.get("Upgrade")?.toLowerCase() !== "websocket") return new Response("expected websocket", { status: 426 });
     if (kind === "meet") return await this.meetConnect();
@@ -360,9 +369,10 @@ export class MeshRelayRoom {
       }
     } catch (e) {
       // WHY only the error NAME: a database error message can quote the values it choked on.
-      meshLog(`handler-error:${e instanceof Error ? e.name : "unknown"}`, this.metaText("room"));
+      meshLog(`handler-error:${e instanceof Error ? e.name : "unknown"}`, this.logTag());
       this.close(ws, 1011, "relay error");
     } finally {
+      if (this.mode === "open") { this.reportBytes(this.now()); await this.refreshGlobal(); }
       await this.flushRegistry(); // registry bookkeeping queued by the handler above (awaited here: no unawaited work after a message)
     }
   }
@@ -460,6 +470,8 @@ export class MeshRelayRoom {
       this.registry({ connected: true });
     }
 
+    // WHY on ANY sign-in (review M3): a set whose registry row was lost or never marked connected repairs it the next time any device signs in.
+    if (this.mode === "open" && !this.reportedSignIn) { this.reportedSignIn = true; this.registry({ connected: true, paired: this.metaNum("paired") === 1 }); }
     ws.serializeAttachment({ ...a, authed: true, dev, nonce: null, ip: "" } satisfies Att);
     // Throttled: at most one write an hour, not one per reconnect (rows written are billed).
     const t = this.now();
@@ -510,6 +522,10 @@ export class MeshRelayRoom {
     const control = isControlGroup(g);
     if (control && isLine) return this.send(ws, { op: "refused", ...idf, reason: "control-group" });
 
+    // WHY (review M2): the relay-wide byte ceiling is enforced here. Over it, new chat lines and other data are refused with the existing "set full"
+    // answer the app already shows as "Relay full"; the roster group (device removals) is still held, it is small and must always get through.
+    if (this.globalFull && !control) return this.send(ws, { op: "over-limit", ...idf, why: "set", fill: "full" });
+
     // Per-sender numbering: each (device, session) must strictly increase. A repeat is a retry or a replay.
     const sender = this.q(`SELECT last_n FROM senders WHERE dev=? AND session=?`, a.dev, session)[0];
     if (sender && n <= Number(sender.last_n)) return this.send(ws, { op: "duplicate", ...idf, g, n });
@@ -556,7 +572,6 @@ export class MeshRelayRoom {
     this.q(`UPDATE groups SET next_seq=?, bytes=bytes+?, last_touch=?, last_writer=?, last_line_at=CASE WHEN ? THEN ? ELSE last_line_at END WHERE g=?`,
       seq + 1, size, now, a.dev, isLine ? 1 : 0, now, g);
     this.metaSet("total_bytes", this.totalBytes() + size);
-    this.reportBytes(now);
     this.noteSender(a.dev, session, n, now, !sender);
     this.send(ws, { op: "stored", ...idf, g, seq, fill: this.fillOf(this.totalBytes()) });
     // Doorbell: tell the OTHER connected members something is waiting, so they fetch now instead of at their next
@@ -1102,6 +1117,20 @@ export class MeshRelayRoom {
     if (this.mode !== "open" || !room || Object.keys(f).length === 0) return;
     await reportRoom(this.env, room, f, this.now());
   }
+  private reportedSignIn = false;
+  // The relay-wide byte total, as last read (at most every 30 s while this object is used). Over the ceiling -> new non-roster holds refused.
+  // WHY a failed read keeps the last answer: existing sets must keep working when the database hiccups.
+  globalFull = false;
+  private globalCheckedAt = 0;
+  private async refreshGlobal(): Promise<void> {
+    const now = this.now();
+    if (this.mode !== "open" || now - this.globalCheckedAt < 30_000) return;
+    this.globalCheckedAt = now;
+    try {
+      const t = await this.env.DB.prepare("SELECT bytes FROM mesh_totals WHERE id=1").first<{ bytes: number }>();
+      this.globalFull = (t?.bytes ?? 0) >= ceilings(this.env).bytes;
+    } catch { /* keep the last answer */ }
+  }
   /** At most one registry write per ten minutes per busy set, and none when the size has not changed. */
   private reportBytes(now: number, force = false): void {
     if (this.mode !== "open") return;
@@ -1112,13 +1141,28 @@ export class MeshRelayRoom {
   }
   /** The hourly sweep's question (src/mesh/registry.ts): "by YOUR clock, are you idle past your limit?" Answers "gone" (erased now, or nothing here
    *  to keep) or "alive". WHY the object decides: its own last_connect and live sockets are the truth; the registry's last_seen is only a hint. */
-  private async purgeCheck(): Promise<Response> {
+  private async purgeCheck(request: Request): Promise<Response> {
     this.ensureInit();
     const now = this.now();
+    // A retired set (every device removed) is a tombstone: it must NOT be wiped (that would let the same key start the room again); its row goes.
+    if (this.metaNum("retired", 0) === 1) return new Response("gone");
     if (this.rosterRowCount() === 0) { await this.abandonAsync(); return new Response("gone"); }
-    if (this.authedSockets().length > 0) return new Response("alive");
-    if (now - this.metaNum("last_connect", now) > this.idleLimit()) { await this.eraseAsync(); return new Response("gone"); }
+    // The sweep may ask for a SHORTER idle limit for unpaired sets while the relay is crowded (never a longer one).
+    const asked = Number(request.headers.get("X-Mesh-Idle-Ms"));
+    const idle = this.metaNum("paired") !== 1 && Number.isFinite(asked) && asked > 0 ? Math.min(asked, this.idleLimit()) : this.idleLimit();
+    if (this.authedSockets().length === 0 && now - this.metaNum("last_connect", now) > idle) { await this.eraseAsync(); return new Response("gone"); }
+    // Alive: this object is the truth, so it repairs its own registry row (review M3).
+    this.registry({ connected: true, paired: this.metaNum("paired") === 1, bytes: this.totalBytes() });
+    await this.flushRegistry();
     return new Response("alive");
+  }
+  /** Asked only after a caller proved the key for this room (create.ts): does this object hold a live roster? Answers its size so the registry row is right. */
+  private async relistCheck(): Promise<Response> {
+    this.ensureInit();
+    if (this.metaNum("retired", 0) !== 1 && this.rosterRowCount() > 0) return new Response(JSON.stringify({ paired: this.metaNum("paired") === 1, bytes: this.totalBytes() }), { status: 200 });
+    // Nothing to keep. An empty object that this question just created erases itself again (a tombstone is left alone).
+    if (this.metaNum("retired", 0) !== 1) await this.abandonAsync();
+    return new Response("none", { status: 404 });
   }
 
   async alarm(): Promise<void> {
