@@ -21,7 +21,7 @@ import { bytesToHex, hexToBytes, isEd25519Point, randomHex, roomIdFor, verifyEd2
 import { KEY_HEX, ROOM_HEX, SIG_HEX, isHex } from "./protocol";
 import { registerRoom, relistLive } from "./registry";
 import { meshCount } from "./metrics";
-import { addressKey, limiterAllows, meshMode, meshRelayEnabled, type RelayLimiter } from "./routes";
+import { addressKey, limiterAllows, networkPrefix, meshMode, meshRelayEnabled, type RelayLimiter } from "./routes";
 
 const enc = new TextEncoder();
 const L = "youcoded-mesh/v1/";
@@ -32,9 +32,18 @@ export const CHALLENGE_TTL_MS = 2 * 60_000;
 export const DEFAULT_POW_BITS = 22;
 const MAX_BODY = 1024;
 
+/** The least work the server will run with in public mode. WHY (second review S7): a mistyped MESH_POW_BITS ("2" for "22") would silently turn the
+ *  work off; below this floor the creation routes refuse (503) instead. MESH_POW_FLOOR_BITS exists ONLY so the test suite can use cheap work; a
+ *  test pins that production config never sets it. THE APP must cap the `bits` it is willing to grind at 26 (a hostile or broken relay must not be
+ *  able to make a phone work for hours). */
+export const POW_FLOOR_BITS = 16;
 export function powBits(env: Pick<Env, "MESH_POW_BITS">): number {
   const n = Number(env.MESH_POW_BITS);
-  return Number.isInteger(n) && n >= 0 && n <= 30 ? n : DEFAULT_POW_BITS;
+  return env.MESH_POW_BITS !== undefined && Number.isInteger(n) && n >= 0 && n <= 30 ? n : DEFAULT_POW_BITS;
+}
+function powFloor(env: Pick<Env, "MESH_POW_FLOOR_BITS">): number {
+  const n = Number(env.MESH_POW_FLOOR_BITS);
+  return env.MESH_POW_FLOOR_BITS !== undefined && Number.isInteger(n) && n >= 0 ? n : POW_FLOOR_BITS;
 }
 
 async function hmacHex(secret: string, text: string): Promise<string> {
@@ -76,6 +85,10 @@ export function createMessage(aud: string, roomHex: string, challenge: string): 
   return enc.encode(`${L}relay-create\0${aud}\0${roomHex}\0${challenge}`);
 }
 
+/** A keyed hash of a network prefix (HMAC with the Worker secret, truncated). It cannot be turned back into an address; rows holding it expire in an hour. */
+async function networkHash(secret: string, prefix: string): Promise<string> {
+  return (await hmacHex(secret, `net\0${prefix}`)).slice(0, 16);
+}
 const json = (body: unknown, status = 200) => new Response(JSON.stringify(body), { status, headers: { "content-type": "application/json", "cache-control": "no-store" } });
 const refuse = (env: Env, status: number, reason: string) => { meshCount(env, "refusal", reason); return json({ error: reason }, status); };
 
@@ -116,7 +129,9 @@ export async function handleMeshCreateRequest(req: Request, env: Env): Promise<R
   // Keyed on the /64 for IPv6 (review M1b): one home or one attacker holds a whole /64, so a per-full-address key would be no limit at all.
   // Challenges and creations share the creation limiter, one token per request, 6 a minute: so at most 3 fully proven creates a minute per
   // network (each create = one challenge + one post). (An earlier comment said so while one challenge could be reused; now it cannot.)
-  const gate = await limiterAllows(env.MESH_CREATE_LIMITER as RelayLimiter | undefined, "open", `mesh-relay:create:${addressKey(req.headers.get("CF-Connecting-IP"))}`);
+  // Creation is keyed on the IPv6 /48 (second review M2), wider than the /64 used for connections: this is the lever worth guarding hardest.
+  if (powBits(env) < powFloor(env)) return refuse(env, 503, "unavailable"); // misconfigured work: refuse rather than run with it off
+  const gate = await limiterAllows(env.MESH_CREATE_LIMITER as RelayLimiter | undefined, "open", `mesh-relay:create:${addressKey(req.headers.get("CF-Connecting-IP"), 3)}`);
   if (gate === "limited") return refuse(env, 429, "rate-limited");
   if (gate === "unavailable") return refuse(env, 503, "unavailable");
 
@@ -148,7 +163,7 @@ export async function handleMeshCreateRequest(req: Request, env: Env): Promise<R
   if (!(await verifyEd25519(signKey, createMessage(url.host, room, challenge), sig))) return refuse(env, 403, "bad-signature");
 
   let r: "created" | "exists" | "full";
-  try { r = await registerRoom(env, room, now); } catch { return refuse(env, 503, "unavailable"); }
+  try { r = await registerRoom(env, room, now, await networkHash(secret, networkPrefix(req.headers.get("CF-Connecting-IP")))); } catch { return refuse(env, 503, "unavailable"); }
   if (r === "full") {
     // The ceilings refuse NEW sets, never a set that is alive (review M3). The caller has just proved it holds the key, so it may ask the
     // object whether it holds a roster; if it does, the room is re-listed past the ceilings. A stranger cannot reach this without the proof.

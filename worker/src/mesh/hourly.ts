@@ -2,17 +2,28 @@
 import type { Env } from "../types";
 import type { Alarm } from "../security/alarms";
 import { meshMode, meshRelayEnabled } from "./routes";
-import { ceilings, registryTotals, sweepRegistry } from "./registry";
+import { ceilings, reconcileTotals, registryTotals, sweepRegistry } from "./registry";
 import { meshCount } from "./metrics";
 
 export async function meshHourly(env: Env, now: number): Promise<Alarm[]> {
   if (!meshRelayEnabled(env) || meshMode(env) !== "open" || !env.MESH_RELAY) return [];
+  // S2: repair a missing totals row and recompute sets/bytes from the rooms; drift means a code path moved a row without the triggers (alarm).
+  const fix = await reconcileTotals(env);
   await sweepRegistry(env, now);
   const t = await registryTotals(env, now);
   meshCount(env, "sets_held", "", t.sets);
   meshCount(env, "bytes_held", "", t.bytes);
   const c = ceilings(env);
   const alarms: Alarm[] = [];
+  if (fix.repaired || fix.setsDrift > 0 || fix.bytesDrift > 0) {
+    alarms.push({ key: "mesh-totals-drift", priority: "default", title: "The device-sync relay's counters needed repair",
+      detail: `totals row ${fix.repaired ? "was missing and was rebuilt" : "present"}; drift sets ${fix.setsDrift}, bytes ${fix.bytesDrift}` });
+  }
+  // M4: an early warning well before the budget is spent.
+  if (t.bytes >= c.bytes * 0.5) {
+    alarms.push({ key: "mesh-bytes-half", priority: "default", title: "The device-sync relay is at half its storage budget",
+      detail: `${t.bytes} bytes reserved (budget ${c.bytes})` });
+  }
   // WHY at 90%: by 100% new users are already being turned away; this gives time to raise the ceiling. Vague title (the channel is public);
   // numbers go to the server log only (same rule as src/security/alarms.ts).
   if (t.sets >= c.sets * 0.9 || t.bytes >= c.bytes * 0.9) {

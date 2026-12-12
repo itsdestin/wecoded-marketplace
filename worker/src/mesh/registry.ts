@@ -3,37 +3,43 @@
 //
 // WHY D1 (see migrations/0013_mesh_registry.sql, 0014_mesh_totals.sql): one consistent answer for the ceilings, already bound and billed.
 //
-// ---- THE MONEY ARITHMETIC (public mode). Price below is TO BE CONFIRMED against the account's Durable Object SQLite storage rate
-//      (assumed $0.20 per GB-month; the design's own figure of "100 GB is about $20 a month" uses the same rate).
-//   Ceilings (defaults, tunable):  10,000 sets  and  100 GiB held  and  120 new sets per hour.
-//   An UNPAIRED set (one device) holds at most 10 MiB in public mode (PUBLIC_UNPAIRED_CAP_BYTES). A set of one has nobody to hand data to, so
-//     the relay only needs its roster frames (4 MiB per writer at most) and a little control traffic.
-//   => ALL possible unpaired sets together: 10,000 x 10 MiB = 97.7 GiB, which is UNDER the 100 GiB byte ceiling by construction, so unpaired
-//      sets alone can never exceed the budget (about $20 a month) and can never jam creation by bytes.
-//   A PAIRED set keeps the full 900 MiB cap (the app relies on it). To pair, an attacker needs a second key and signed roster statements, and
-//      each set still costs a proof-of-work, a creation slot (120 an hour, so at most 2,880 a day) and a /64-keyed limiter token.
-//   The 100 GiB ceiling is enforced on HOLDS: every object reads the registry's running byte total (at most every 30 s while it is used) and,
-//      once it is at or over the ceiling, refuses new non-roster holds with the existing "over-limit / set / full" answer. The roster group is
-//      still held (a removal of a stolen device must always get through; it is capped at 4 MiB per device).
-//   Overshoot bound: between two reads a set can add at most min(its cap, 10 MiB/s x 30 s = 300 MiB). So stored bytes <= 100 GiB + 300 MiB x
-//      (sets writing in that 30 s). That is a bounded, stated number, not "unbounded"; it is NOT a hard cap at exactly 100 GiB.
-//   Bytes freed by delivery are reported too (throttled to once every 10 minutes per object), so the total falls again and creation reopens.
+// ---- THE MONEY ARITHMETIC (public mode), second review. PRICE IS UNCONFIRMED: assumed $0.20 per GiB-month of Durable Object SQLite storage (the
+//      design's own "100 GB is about $20 a month" uses it); confirm against the account's plan before switching on.
+//   Defaults: 10,000 sets, a 100 GiB byte budget, a free floor of 10 MiB per set, 8 MiB reservation chunks.
+//   HOW BYTES ARE COUNTED: a set stores the first 10 MiB (PUBLIC_UNPAIRED_CAP_BYTES, the "floor") without asking anyone. Every byte above the floor
+//      must first be RESERVED from the relay-wide budget, in 8 MiB chunks, atomically (`reserveBytes`: the registry total is checked and raised in
+//      one statement). A set reserves BEFORE it stores and gives back only AFTER bytes are freed (whole chunks at once, anything left by a trailing
+//      alarm 10 minutes later), so the registry total is never behind the truth, even when a set uploads and then goes silent.
+//   THEREFORE (a hard bound, not an estimate):  stored bytes <= reserved bytes + sets x floor.
+//      reserved bytes <= 100 GiB budget, plus the roster-exempt overshoot below.
+//      sets x floor   <= 10,000 x 10 MiB = 97.7 GiB.
+//   ROSTER-EXEMPT BYTES: a device-removal frame (roster group) may reserve past the budget, but only up to 110% of it (EXEMPT_CEILING_FACTOR), so a
+//      removal of a lost phone still gets through when the relay is full, and an attacker still cannot push the total further. Overshoot <= 10 GiB.
+//   WORST CASE TOTAL = 100 GiB + 10 GiB + 97.7 GiB = 207.7 GiB, about $41.5 a month at the unconfirmed $0.20. (Unpaired sets alone: at most 97.7 GiB,
+//      about $19.5, and they can never block a paired set: the budget is only spent above the floor.)
+//   A paired set keeps the full 900 MiB cap the app relies on: it is just charged to the budget above its floor.
+//   The old comment here claimed an overshoot of "300 MiB per writing set per 30 s"; that described a design that polled the total and is gone.
 import type { Env } from "../types";
 import { MEET_HEX, ROOM_HEX, DAY_MS, isHex } from "./protocol";
 import { meshCount } from "./metrics";
 
 /** An unpaired set idle this long is erased (design "Limits with no account": unproven sets are purged after 7 idle days). */
 export const UNPAIRED_IDLE_ERASE_MS = 7 * DAY_MS;
-/** While the registry is at or over this fraction of the SET ceiling, unpaired sets are purged after only one idle day (review M1d): the
- *  top fifth of the ceiling is kept free for sets that actually paired. */
-export const HEADROOM_FRACTION = 0.8;
-export const UNPAIRED_IDLE_ERASE_PRESSURE_MS = DAY_MS;
 /** A registered set whose first device never signed in is dropped (after asking its object) once it is this old and untouched. */
 export const UNCONNECTED_TTL_MS = 60 * 60_000;
 /** last_seen is written at most this often per room (rows written are billed). */
 export const LAST_SEEN_THROTTLE_MS = 60 * 60_000;
 /** What an unpaired set may hold at the public relay (see the arithmetic above). */
 export const PUBLIC_UNPAIRED_CAP_BYTES = 10 * 1024 * 1024;
+/** Byte reservations are taken in chunks this big (one registry write per chunk, not per frame). */
+export const RESERVE_CHUNK_BYTES = 8 * 1024 * 1024;
+/** Roster-group holds may reserve up to this multiple of the byte budget (see the arithmetic above). */
+export const EXEMPT_CEILING_FACTOR = 1.1;
+/** The trailing settle of a reservation: armed whenever the reservation differs from what is needed, so the final value is always sent. */
+export const RESERVE_REPORT_MS = 10 * 60_000;
+/** Each network (IPv4 /24, IPv6 /48) may take at most this share of the hourly creation cap; a quarter of the cap is a lane for networks with no creation in the last hour. */
+export const PER_NETWORK_SHARE = 0.1;
+export const RESERVED_LANE_SHARE = 0.25;
 /** A sweep row whose object could not be asked waits this long before it is asked again, so failing rows cannot starve the rest (S6). */
 export const SWEEP_BACKOFF_MS = 3 * 60 * 60_000;
 
@@ -44,12 +50,12 @@ export const DEFAULT_MAX_BYTES = 100 * 1024 * 1024 * 1024;
 export const DEFAULT_MAX_CREATES_PER_HOUR = 120;
 
 type Db = Pick<Env, "DB">;
-function num(raw: string | undefined, fallback: number): number {
+function num(raw: string | undefined, fallback: number, zeroOk = false): number {
   const n = Number(raw);
-  return Number.isFinite(n) && n > 0 ? n : fallback;
+  return Number.isFinite(n) && (n > 0 || (zeroOk && raw !== undefined && raw.trim() !== "" && n === 0)) ? n : fallback;
 }
 export function ceilings(env: Pick<Env, "MESH_MAX_SETS" | "MESH_MAX_BYTES" | "MESH_MAX_CREATES_PER_HOUR">): { sets: number; bytes: number; perHour: number } {
-  return { sets: num(env.MESH_MAX_SETS, DEFAULT_MAX_SETS), bytes: num(env.MESH_MAX_BYTES, DEFAULT_MAX_BYTES), perHour: num(env.MESH_MAX_CREATES_PER_HOUR, DEFAULT_MAX_CREATES_PER_HOUR) };
+  return { sets: num(env.MESH_MAX_SETS, DEFAULT_MAX_SETS), bytes: num(env.MESH_MAX_BYTES, DEFAULT_MAX_BYTES), perHour: num(env.MESH_MAX_CREATES_PER_HOUR, DEFAULT_MAX_CREATES_PER_HOUR, true) /* "0" = PAUSE: refuse every new set */ };
 }
 
 export async function roomRegistered(env: Db, room: string): Promise<boolean> {
@@ -65,19 +71,70 @@ export async function touchRegistered(env: Db, room: string, now: number): Promi
   return true;
 }
 
-/** Registers a room unless a ceiling is reached. WHY one statement against the one-row totals table (not COUNT/SUM over every row): the sets
- *  ceiling, the byte ceiling and the global new-sets-per-hour cap are decided together with the insert, so a burst cannot overshoot, and a
- *  creation attempt costs one primary-key read. An already-listed room is answered first ("exists") without touching the totals. */
-export async function registerRoom(env: Db & Pick<Env, "MESH_MAX_SETS" | "MESH_MAX_BYTES" | "MESH_MAX_CREATES_PER_HOUR">, room: string, now: number): Promise<"created" | "exists" | "full"> {
+/** Registers a room unless a ceiling is reached. WHY one batch against the one-row totals table (not COUNT/SUM over every room): the sets
+ *  ceiling, the byte budget and the creation limits are decided together with the insert, so a burst cannot overshoot.
+ *  CREATION LIMITS (second review M2), all over a SLIDING hour of `mesh_create_log` (one row per creation; `net` = keyed hash of the network prefix):
+ *    - the whole relay: at most `perHour` (0 = paused: nothing new);
+ *    - one network: at most 10% of that (at least 1);
+ *    - a lane: only 75% of the cap is open to networks that already created a set this hour; the last quarter is for networks that have not.
+ *  HONEST LIMIT: this raises an attacker's cost (many networks, 22 bits of work each, and the lane for newcomers), it does NOT make a lockout
+ *  impossible: someone with thousands of networks can still use the whole cap. Turnstile (a human check) or creation backed by a sign-in are the
+ *  stronger options and are the owner's decision.
+ *  An already-listed room is answered first ("exists") without touching any of this. */
+export async function registerRoom(env: Db & Pick<Env, "MESH_MAX_SETS" | "MESH_MAX_BYTES" | "MESH_MAX_CREATES_PER_HOUR">, room: string, now: number, net = "unknown"): Promise<"created" | "exists" | "full"> {
   if (await roomRegistered(env, room)) return "exists";
   const c = ceilings(env);
-  const r = await env.DB.prepare(
-    `INSERT OR IGNORE INTO mesh_rooms(room, created_at, last_seen, connected, paired, bytes)
-     SELECT ?1, ?2, ?2, 0, 0, 0 FROM mesh_totals
-      WHERE id=1 AND sets < ?3 AND bytes < ?4 AND (CASE WHEN ?2 - win_start >= 3600000 THEN 0 ELSE win_n END) < ?5`
-  ).bind(room, now, c.sets, c.bytes, c.perHour).run();
-  if (r.meta.changes > 0) return "created";
-  return (await roomRegistered(env, room)) ? "exists" : "full";
+  const since = now - 3_600_000;
+  const per = Math.max(1, Math.floor(c.perHour * PER_NETWORK_SHARE));
+  const general = Math.floor(c.perHour * (1 - RESERVED_LANE_SHARE));
+  const attempt = async () => {
+    const [r] = await env.DB.batch([
+      env.DB.prepare(
+        `INSERT OR IGNORE INTO mesh_rooms(room, created_at, last_seen, connected, paired, bytes)
+         SELECT ?1, ?2, ?2, 0, 0, 0 FROM mesh_totals
+          WHERE id=1 AND sets < ?3 AND bytes < ?4
+            AND (SELECT COUNT(*) FROM mesh_create_log WHERE at > ?5) < ?6
+            AND (SELECT COUNT(*) FROM mesh_create_log WHERE at > ?5 AND net = ?7) < ?8
+            AND ((SELECT COUNT(*) FROM mesh_create_log WHERE at > ?5) < ?9 OR (SELECT COUNT(*) FROM mesh_create_log WHERE at > ?5 AND net = ?7) = 0)`
+      ).bind(room, now, c.sets, c.bytes, since, c.perHour, net, per, general),
+      // changes() = rows the insert above wrote: the log row exists only when a set was really created
+      env.DB.prepare("INSERT INTO mesh_create_log(net, at) SELECT ?1, ?2 WHERE changes() > 0").bind(net, now),
+    ]);
+    return r!.meta.changes > 0;
+  };
+  if (await attempt()) return "created";
+  if (await roomRegistered(env, room)) return "exists";
+  // S2: a missing totals row would make every attempt read as "full" for ever, silently. Repair it once and try again.
+  if (await ensureTotals(env)) return (await attempt()) ? "created" : (await roomRegistered(env, room)) ? "exists" : "full";
+  return "full";
+}
+
+/** Inserts the totals row if it is missing (true = it was). Recomputed from the rooms by `reconcileTotals`. */
+export async function ensureTotals(env: Db): Promise<boolean> {
+  const r = await env.DB.prepare("INSERT OR IGNORE INTO mesh_totals(id, sets, bytes, win_start, win_n) SELECT 1, COUNT(*), COALESCE(SUM(bytes),0), 0, 0 FROM mesh_rooms").run();
+  return r.meta.changes > 0;
+}
+
+/** Hourly: make the totals row equal the rooms table (a missing row is created). Returns how far the stored numbers had drifted. */
+export async function reconcileTotals(env: Db): Promise<{ repaired: boolean; setsDrift: number; bytesDrift: number }> {
+  const repaired = await ensureTotals(env);
+  const t = await env.DB.prepare("SELECT sets, bytes FROM mesh_totals WHERE id=1").first<{ sets: number; bytes: number }>();
+  const a = await env.DB.prepare("SELECT COUNT(*) AS n, COALESCE(SUM(bytes),0) AS b FROM mesh_rooms").first<{ n: number; b: number }>();
+  const setsDrift = Math.abs((t?.sets ?? 0) - (a?.n ?? 0)), bytesDrift = Math.abs((t?.bytes ?? 0) - (a?.b ?? 0));
+  if (setsDrift || bytesDrift) await env.DB.prepare("UPDATE mesh_totals SET sets=?, bytes=? WHERE id=1").bind(a?.n ?? 0, a?.b ?? 0).run();
+  return { repaired, setsDrift, bytesDrift };
+}
+
+/** Takes `amount` more bytes of the relay-wide budget for this room, only if the total stays at or under `limit`. One statement: the check and
+ *  the raise cannot be split by another set, and the totals trigger moves the total with the row, so nothing is counted twice. */
+export async function reserveBytes(env: Db, room: string, amount: number, limit: number): Promise<boolean> {
+  const r = await env.DB.prepare("UPDATE mesh_rooms SET bytes = bytes + ?1 WHERE room = ?2 AND (SELECT bytes FROM mesh_totals WHERE id=1) + ?1 <= ?3").bind(amount, room, limit).run();
+  return r.meta.changes > 0;
+}
+/** Sets this room's reservation to exactly `bytes` (giving back what is no longer needed). false = the room has no row. */
+export async function setReserved(env: Db, room: string, bytes: number): Promise<boolean> {
+  const r = await env.DB.prepare("UPDATE mesh_rooms SET bytes = ?1 WHERE room = ?2").bind(bytes, room).run();
+  return r.meta.changes > 0;
 }
 
 /** A room whose OBJECT holds a roster is re-listed whatever the ceilings say (review M3): the object is the truth, and refusing it would lock a
@@ -110,37 +167,40 @@ export async function meetLive(env: Db, m: string, now: number): Promise<boolean
   return isHex(m, MEET_HEX) && !!(await env.DB.prepare("SELECT 1 AS x FROM mesh_meets WHERE m=? AND expires_at>?").bind(m, now).first());
 }
 
-/** Totals for the counters and the attack alarms: one row. */
+/** Totals for the counters and the attack alarms: one row, plus creations in the last (sliding) hour. */
 export async function registryTotals(env: Db, now = Date.now()): Promise<{ sets: number; bytes: number; createdThisHour: number }> {
-  const r = await env.DB.prepare("SELECT sets, bytes, win_start, win_n FROM mesh_totals WHERE id=1").first<{ sets: number; bytes: number; win_start: number; win_n: number }>();
-  if (!r) return { sets: 0, bytes: 0, createdThisHour: 0 };
-  return { sets: r.sets, bytes: r.bytes, createdThisHour: now - r.win_start >= 3_600_000 ? 0 : r.win_n };
+  const r = await env.DB.prepare("SELECT sets, bytes FROM mesh_totals WHERE id=1").first<{ sets: number; bytes: number }>();
+  const c = await env.DB.prepare("SELECT COUNT(*) AS n FROM mesh_create_log WHERE at > ?").bind(now - 3_600_000).first<{ n: number }>();
+  return { sets: r?.sets ?? 0, bytes: r?.bytes ?? 0, createdThisHour: c?.n ?? 0 };
 }
 
 /** The hourly sweep (called from the hourly cron). Returns how many rooms it erased/dropped.
  *  A row is ASKED ABOUT (its object is asked "are you idle by your own clock?") when
  *    - it never connected, is over an hour old and has not been seen for an hour; or
- *    - it is unpaired and unseen for 7 days (one day while the registry is at 80% of the set ceiling); or
+ *    - it is unpaired and unseen for 7 days; or
  *    - it is unseen for 91 days.
  *  The OBJECT decides. "gone" (nothing to keep, or erased now) removes the row; "alive" means the object repairs its own row (connected, paired,
- *  bytes) and the row stays: a live set's row is NEVER deleted on the registry's say-so (review M3).
- *  Fairness (S6): oldest first, at most `batch` per run, and a row whose object could not be reached backs off for three hours. */
-export async function sweepRegistry(env: Db & Pick<Env, "MESH_RELAY" | "APP_ANALYTICS" | "MESH_MAX_SETS" | "MESH_MAX_BYTES" | "MESH_MAX_CREATES_PER_HOUR">, now: number, batch = 50): Promise<number> {
+ *  bytes) and the row stays: a live set's row is NEVER deleted on the registry's say-so. There is no early purge under pressure (owner/review: it
+ *  erased honest sets).
+ *  Fairness: oldest first, at most `batch` (200) per run and a time budget (20 s), and a row whose object could not be reached backs off for
+ *  three hours. SUBREQUEST LIMIT TO BE CONFIRMED: each asked row costs one Durable Object call plus one or two database calls; a scheduled run is
+ *  allowed 1,000 subrequests on the paid plan and 50 on the free one, so 200 rows is within the paid limit only. */
+export async function sweepRegistry(env: Db & Pick<Env, "MESH_RELAY" | "APP_ANALYTICS">, now: number, batch = 200, budgetMs = 20_000): Promise<number> {
   let n = 0;
+  const started = Date.now();
   await env.DB.prepare("DELETE FROM mesh_meets WHERE expires_at<?").bind(now).run();
-  const t = await registryTotals(env, now);
-  const pressure = t.sets >= ceilings(env).sets * HEADROOM_FRACTION;
-  const unpairedLimit = pressure ? UNPAIRED_IDLE_ERASE_PRESSURE_MS : UNPAIRED_IDLE_ERASE_MS;
+  await env.DB.prepare("DELETE FROM mesh_create_log WHERE at<?").bind(now - 3_600_000).run();
   const stale = await env.DB.prepare(
     `SELECT room FROM mesh_rooms
       WHERE retry_at<=?1 AND ((connected=0 AND created_at<?2 AND last_seen<?2) OR (paired=0 AND last_seen<?3) OR last_seen<?4)
       ORDER BY last_seen LIMIT ?5`
-  ).bind(now, now - UNCONNECTED_TTL_MS, now - unpairedLimit, now - 91 * DAY_MS, batch).all<{ room: string }>();
+  ).bind(now, now - UNCONNECTED_TTL_MS, now - UNPAIRED_IDLE_ERASE_MS, now - 91 * DAY_MS, batch).all<{ room: string }>();
   for (const { room } of stale.results) {
+    if (Date.now() - started > budgetMs) break; // the rest wait for the next hour, oldest first
     if (!isHex(room, ROOM_HEX)) { await forgetRoom(env, room); continue; }
     let gone = false;
     try {
-      const res = await env.MESH_RELAY!.get(env.MESH_RELAY!.idFromName(room)).fetch(new Request("https://mesh-relay.internal/purge-check", { headers: { "X-Mesh-Kind": "purge-check", "X-Mesh-Room": room, "X-Mesh-Idle-Ms": String(unpairedLimit) } }));
+      const res = await env.MESH_RELAY!.get(env.MESH_RELAY!.idFromName(room)).fetch(new Request("https://mesh-relay.internal/purge-check", { headers: { "X-Mesh-Kind": "purge-check", "X-Mesh-Room": room } }));
       if (res.status !== 200) throw new Error("not answered");
       gone = (await res.text()) === "gone";
     } catch {
