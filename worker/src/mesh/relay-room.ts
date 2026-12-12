@@ -33,7 +33,7 @@ import {
 } from "./protocol";
 import { deviceIdFor, isEd25519Point, randomHex, relayAuthMessage, roomIdFor, rosterStatementMessage, verifyEd25519 } from "./auth";
 import { limiterAllows, meshMode, type MeshMode } from "./routes";
-import { EXEMPT_CEILING_FACTOR, PUBLIC_UNPAIRED_CAP_BYTES, RESERVE_CHUNK_BYTES, RESERVE_REPORT_MS, UNPAIRED_IDLE_ERASE_MS, ceilings, forgetRoom, recordMeet, reportRoom, reserveBytes, setReserved } from "./registry";
+import { EXEMPT_CEILING_FACTOR, PUBLIC_UNPAIRED_CAP_BYTES, RESERVE_CHUNK_BYTES, RESERVE_REPORT_MS, UNPAIRED_IDLE_ERASE_MS, ceilings, forgetRoom, recordMeet, relistLive, reportRoom, setReservation } from "./registry";
 import { meshCount } from "./metrics";
 
 /** The only logging in the relay. Event name + 8-character room prefix, nothing else. */
@@ -190,6 +190,8 @@ export class MeshRelayRoom {
   private metaNum(k: string, d = 0): number { const r = this.q(`SELECT v FROM meta WHERE k=?`, k); return r.length ? Number(r[0]!.v) : d; }
   private metaText(k: string): string | null { const r = this.q(`SELECT v FROM meta WHERE k=?`, k); return r.length ? String(r[0]!.v) : null; }
   private metaSet(k: string, v: number | string): void { this.q(`INSERT INTO meta(k,v) VALUES(?,?) ON CONFLICT(k) DO UPDATE SET v=excluded.v`, k, v); }
+  /** Writes only when the value changes (rows written are billed; the per-message reconcile would otherwise write on every message). */
+  private metaSetIfChanged(k: string, v: number): void { if (this.metaNum(k, 0) !== v) this.metaSet(k, v); }
   private totalBytes(): number { return this.metaNum("total_bytes"); }
   private activeDevices(): string[] { return this.q(`SELECT dev FROM roster WHERE removed=0`).map((r) => String(r.dev)); }
 
@@ -356,7 +358,7 @@ export class MeshRelayRoom {
         case "drop-group": return this.dropGroupOp(ws, h);
         case "reg-get": return this.regGet(ws, h);
         case "reg-list": return this.regList(ws, h);
-        case "reg-set": return this.regSet(ws, h, m.payload);
+        case "reg-set": return await this.regSetEntry(ws, a, h, m.payload);
         case "presence": return this.send(ws, { op: "presence-result", ...this.idOf(h), devices: this.onlineDevices() });
         case "pass": return this.pass(ws, a, h, m.payload);
         case "beat": return this.beat(ws, a, h);
@@ -372,8 +374,9 @@ export class MeshRelayRoom {
       meshLog(`handler-error:${e instanceof Error ? e.name : "unknown"}`, this.logTag());
       this.close(ws, 1011, "relay error");
     } finally {
-      if (this.mode === "open") await this.reconcileReservation(false); // release whole chunks that were freed, and arm the trailing alarm
-      await this.flushRegistry(); // registry bookkeeping queued by the handler above (awaited here: no unawaited work after a message)
+      // WHY nothing at all outside public mode (second-review M1): no storage read, no database call, so the earlier modes behave exactly as before
+      // (and an object erased while this handler ran is not touched).
+      if (this.mode === "open") await this.locked(async () => { await this.reconcileReservation(false); await this.flushRegistry(); });
     }
   }
 
@@ -502,43 +505,64 @@ export class MeshRelayRoom {
   }
 
   // ---------------------------------------------------------------- hold
+  /** Outside public mode: the original synchronous path, no lock, no database. In public mode the WHOLE hold runs under the per-object lock (second
+   *  review M1): checks first (all synchronous, refusals cost no database call), then the reservation (the only await), then everything is checked
+   *  AGAIN synchronously against the state as it is now, and only then is the frame stored. So pipelined holds keep their order, two holds cannot both
+   *  reserve, and a device removed while the reservation was in flight gets nothing stored. */
   private async hold(ws: WebSocket, a: Att, h: Record<string, unknown>, payload: Uint8Array): Promise<void> {
+    if (this.mode !== "open") { this.holdSync(ws, a, h, payload, null); return; }
+    await this.locked(async () => {
+      const need = this.holdSync(ws, a, h, payload, null);
+      if (!need) return;                                                    // stored, or refused (no database call was made)
+      const idf = this.idOf(h);
+      const out = await this.setAbsolute(this.wantReserved(need.total), need.control);
+      if (out !== "ok") { for (const r of need.released) this.broadcast({ op: "released", g: r.g, throughSeq: r.through }); return this.sendUnreserved(ws, idf, out); }
+      // re-validate against NOW: the device may have been removed, or the socket closed, while the reservation was in flight
+      const row = this.q(`SELECT removed FROM roster WHERE dev=?`, a.dev)[0];
+      if (!row || Number(row.removed) === 1) return this.close(ws, CLOSE_DEVICE_REMOVED, "device removed");
+      if (ws.readyState !== WebSocket.READY_STATE_OPEN) return;
+      this.holdSync(ws, a, h, payload, need);
+    });
+  }
+  /** The answer when a reservation could not be had. "full" = the relay-wide budget (the existing "set full" reply the app shows as "Relay full").
+   *  "down" = the registry could not be reached: `refused` with its own reason, which the app already carries as a generic hold refusal (it keeps the
+   *  frame and retries) without saying "relay full". */
+  private sendUnreserved(ws: WebSocket, idf: object, out: "full" | "down"): void {
+    if (out === "down") return this.send(ws, { op: "refused", ...idf, reason: "registry-unavailable" });
+    return this.send(ws, { op: "over-limit", ...idf, why: "set", fill: "full" });
+  }
+  /** One pass of the hold rules. `again` = null on the first pass; on the second (after a reservation) it carries what the first pass found.
+   *  Returns the bytes that must be reserved before the frame can be stored (first pass, public mode only), or undefined when it stored or refused. */
+  private holdSync(ws: WebSocket, a: Att, h: Record<string, unknown>, payload: Uint8Array, again: { total: number; control: boolean; released: Array<{ g: string; through: number }> } | null): { total: number; control: boolean; released: Array<{ g: string; through: number }> } | undefined {
     const idf = this.idOf(h);
-    if (this.flood(ws, this.recentHolds, RATE_MAX_HOLDS)) return this.send(ws, { op: "over-limit", ...idf, why: "rate" });
+    if (again === null && this.flood(ws, this.recentHolds, RATE_MAX_HOLDS)) return void this.send(ws, { op: "over-limit", ...idf, why: "rate" });
     // WHY a named refusal, never a silent drop: the sender must learn this frame was NOT held so it keeps it and offers it again later.
     // WHY the device-list group is exempt (owner's decision, 2026-12): its frames are small, already have the relay's own long keep, and a removal of a lost or stolen device must reach a device
     // that was asleep even when the remover and the super-host are both gone. The switch stops chat lines and everything else; this one group is always held.
-    if (!this.holdingOn() && !(typeof h.g === "string" && isControlGroup(h.g))) return this.send(ws, { op: "refused", ...idf, reason: "relay-off" });
-    if (payload.byteLength === 0) return this.send(ws, { op: "refused", ...idf, reason: "empty-frame" });
-    if (payload.byteLength > this.limits.maxFrame) return this.send(ws, { op: "over-limit", ...idf, why: "frame" });
-    if (!isGroupName(h.g) || !isHex(h.session, SESSION_HEX) || !isCount(h.n) || h.n < 1) return this.send(ws, { op: "refused", ...idf, reason: "bad-header" });
+    if (!this.holdingOn() && !(typeof h.g === "string" && isControlGroup(h.g))) return void this.send(ws, { op: "refused", ...idf, reason: "relay-off" });
+    if (payload.byteLength === 0) return void this.send(ws, { op: "refused", ...idf, reason: "empty-frame" });
+    if (payload.byteLength > this.limits.maxFrame) return void this.send(ws, { op: "over-limit", ...idf, why: "frame" });
+    if (!isGroupName(h.g) || !isHex(h.session, SESSION_HEX) || !isCount(h.n) || h.n < 1) return void this.send(ws, { op: "refused", ...idf, reason: "bad-header" });
     // Forged sender: the relay stamps identity from the proven connection, never from a claim.
-    if (h.from !== a.dev) return this.send(ws, { op: "refused", ...idf, reason: "forged-sender" });
+    if (h.from !== a.dev) return void this.send(ws, { op: "refused", ...idf, reason: "forged-sender" });
     const g = h.g, session = h.session, n = h.n;
     const size = payload.byteLength;
     // WHY (review 2, N5): the retention class of a group the relay knows by name is fixed by that name. `line:true` on `roster` would make it releasable
     // under pressure and purgeable after 30 days, so any member could have the relay forget the roster frames. Refused, deterministically.
     const isLine = h.line === true;
     const control = isControlGroup(g);
-    if (control && isLine) return this.send(ws, { op: "refused", ...idf, reason: "control-group" });
-
-    // WHY a RESERVATION before the frame is written (second review M1/M4): the relay-wide byte total is the sum of what sets have reserved, and a
-    // set reserves BEFORE it stores, so the total can never be behind the truth (an earlier version reported sizes after the fact and could be blind
-    // for weeks). The first PUBLIC_UNPAIRED_CAP_BYTES of every set need no reservation (a guaranteed floor: filling the relay cannot stop anyone
-    // from holding that much); above it, bytes are reserved in 8 MiB chunks, atomically against the ceiling. Refused = the existing "set full" answer
-    // (the app shows "Relay full"). Roster-group holds (device removals) are exempt from the ceiling up to 110% of it, so a removal still gets through.
-    if (this.mode === "open" && !(await this.ensureReserved(this.totalBytes() + size, control))) return this.send(ws, { op: "over-limit", ...idf, why: "set", fill: "full" });
+    if (control && isLine) return void this.send(ws, { op: "refused", ...idf, reason: "control-group" });
 
     // Per-sender numbering: each (device, session) must strictly increase. A repeat is a retry or a replay.
     const sender = this.q(`SELECT last_n FROM senders WHERE dev=? AND session=?`, a.dev, session)[0];
-    if (sender && n <= Number(sender.last_n)) return this.send(ws, { op: "duplicate", ...idf, g, n });
+    if (sender && n <= Number(sender.last_n)) return void this.send(ws, { op: "duplicate", ...idf, g, n });
 
     const now = this.now();
     let grp = this.q(`SELECT next_seq, bytes, has_line FROM groups WHERE g=?`, g)[0];
     // WHY (review 2, N5): for any other group the FIRST hold decides the class for good; a later hold that disagrees is refused, not applied.
-    if (grp && !control && (Number(grp.has_line) === 1) !== isLine) return this.send(ws, { op: "refused", ...idf, reason: "group-class" });
+    if (grp && !control && (Number(grp.has_line) === 1) !== isLine) return void this.send(ws, { op: "refused", ...idf, reason: "group-class" });
     if (!grp) {
-      if (Number(this.q(`SELECT count(*) n FROM groups`)[0]!.n) >= this.limits.maxGroups) return this.send(ws, { op: "over-limit", ...idf, why: "groups" });
+      if (Number(this.q(`SELECT count(*) n FROM groups`)[0]!.n) >= this.limits.maxGroups) return void this.send(ws, { op: "over-limit", ...idf, why: "groups" });
       // The class is decided here, once (has_line is never updated afterwards).
       this.q(`INSERT INTO groups(g,next_seq,bytes,last_line_at,last_touch,released_through,last_writer,has_line) VALUES(?,?,?,?,?,?,?,?)`, g, 1, 0, now, now, 0, a.dev, isLine ? 1 : 0);
       grp = { next_seq: 1, bytes: 0, has_line: isLine ? 1 : 0 };
@@ -550,26 +574,39 @@ export class MeshRelayRoom {
     let capLimit = this.cap();
     if (!isLine) {
       const roster = control;
-      if (!roster && Number(grp.bytes) + size > this.limits.otherGroupBytes) return this.send(ws, { op: "over-limit", ...idf, why: "group", fill: this.fillOf(this.totalBytes()) });
+      if (!roster && Number(grp.bytes) + size > this.limits.otherGroupBytes) return void this.send(ws, { op: "over-limit", ...idf, why: "group", fill: this.fillOf(this.totalBytes()) });
       const own = roster
         ? this.q(`SELECT coalesce(sum(sz),0) b, count(*) n FROM frames WHERE w=? AND g=?`, a.dev, g)[0]!
         : this.q(`SELECT coalesce(sum(f.sz),0) b, count(*) n FROM frames f JOIN groups gr ON gr.g=f.g WHERE f.w=? AND gr.has_line=0 AND f.g NOT IN (${CONTROL_GROUPS.map(() => "?").join(",")})`, a.dev, ...CONTROL_GROUPS)[0]!;
       const maxBytes = roster ? this.limits.rosterWriterBytes : this.limits.otherWriterBytes;
       const maxFrames = roster ? this.limits.rosterWriterFrames : this.limits.otherWriterFrames;
-      if (Number(own.b) + size > maxBytes || Number(own.n) + 1 > maxFrames) return this.send(ws, { op: "over-limit", ...idf, why: "writer", fill: this.fillOf(this.totalBytes()) });
+      if (Number(own.b) + size > maxBytes || Number(own.n) + 1 > maxFrames) return void this.send(ws, { op: "over-limit", ...idf, why: "writer", fill: this.fillOf(this.totalBytes()) });
       if (!roster) capLimit = this.cap() - Math.floor(this.cap() * CONTROL_RESERVE_FRACTION);
     }
     // One group alone may not exceed the set's ceiling (a chat over the ceiling is never held; the host says "Relay full").
-    if (Number(grp.bytes) + size > this.cap()) return this.send(ws, { op: "over-limit", ...idf, why: "group", fill: this.fillOf(this.totalBytes()) });
+    if (Number(grp.bytes) + size > this.cap()) return void this.send(ws, { op: "over-limit", ...idf, why: "group", fill: this.fillOf(this.totalBytes()) });
     let released: Array<{ g: string; through: number }> = [];
     if (this.totalBytes() + size > capLimit) released = this.makeRoom(size, g, a.dev, capLimit);
     if (this.totalBytes() + size > capLimit) {
       // WHY announce first (finding 10): groups were already emptied above; devices must hear "released" even when
       // this write is then refused (possible only if byte accounting drifted), instead of discovering it later as a gap.
       for (const r of released) this.broadcast({ op: "released", g: r.g, throughSeq: r.through });
-      return this.send(ws, { op: "over-limit", ...idf, why: "set", fill: "full" });
+      return void this.send(ws, { op: "over-limit", ...idf, why: "set", fill: "full" });
     }
 
+    // WHY the RESERVATION is the LAST check (second review M1/S4): the relay-wide byte total is the sum of what sets have reserved, and a set reserves
+    // BEFORE it stores, so the total can never be behind the truth. The first PUBLIC_UNPAIRED_CAP_BYTES of every set need no reservation (a guaranteed
+    // floor); above it, bytes are reserved in 8 MiB chunks, atomically against the ceiling (roster-group holds may go to 110% of it, so a removal still
+    // gets through). A hold that is a duplicate, over a quota or otherwise refused never reaches here, so it costs no database call.
+    if (this.mode === "open") {
+      const total = this.totalBytes() + size;
+      if (this.wantReserved(total) > this.reservedNow()) {
+        if (again === null) return { total, control, released };           // the caller reserves, then runs this again from the top
+        for (const r of released) this.broadcast({ op: "released", g: r.g, throughSeq: r.through });
+        return void this.send(ws, { op: "over-limit", ...idf, why: "set", fill: "full" }); // state moved during the reservation: refuse rather than store unreserved
+      }
+    }
+    if (again) released = [...again.released, ...released];                 // lines the first pass released are announced with this write
     const seq = Number(grp.next_seq);
     this.q(`INSERT INTO frames(g,seq,sz,b,w,t) VALUES(?,?,?,?,?,?)`, g, seq, size, payload, a.dev, now);
     this.q(`UPDATE groups SET next_seq=?, bytes=bytes+?, last_touch=?, last_writer=?, last_line_at=CASE WHEN ? THEN ? ELSE last_line_at END WHERE g=?`,
@@ -699,21 +736,43 @@ export class MeshRelayRoom {
     const rev = more ? rows[rows.length - 1]!.rev : this.metaNum("rev", 0);
     this.send(ws, { op: "reg-list-result", ...this.idOf(h), rev, more, regs: rows.map((r) => ({ key: r.k, token: r.tok, len: r.v.length })) }, body);
   }
-  private regSet(ws: WebSocket, h: Record<string, unknown>, payload: Uint8Array): void {
+  /** Same shape as `hold` (second review M2): registers count toward the set's bytes, so a growing write reserves like a hold does (4096 x 16 KiB = 64 MiB per
+   *  paired set would otherwise sit outside the byte bound). Outside public mode: the original synchronous path. */
+  private async regSetEntry(ws: WebSocket, a: Att, h: Record<string, unknown>, payload: Uint8Array): Promise<void> {
+    if (this.mode !== "open") { this.regSet(ws, h, payload, null); return; }
+    await this.locked(async () => {
+      const need = this.regSet(ws, h, payload, null);
+      if (!need) return;
+      const out = await this.setAbsolute(this.wantReserved(need.total), false);
+      if (out !== "ok") return this.sendUnreserved(ws, this.idOf(h), out);
+      const row = this.q(`SELECT removed FROM roster WHERE dev=?`, a.dev)[0];
+      if (!row || Number(row.removed) === 1) return this.close(ws, CLOSE_DEVICE_REMOVED, "device removed");
+      if (ws.readyState !== WebSocket.READY_STATE_OPEN) return;
+      this.regSet(ws, h, payload, need);
+    });
+  }
+  private regSet(ws: WebSocket, h: Record<string, unknown>, payload: Uint8Array, again: { total: number } | null): { total: number } | undefined {
     const idf = this.idOf(h);
-    if (!isRegisterKey(h.key) || !isCount(h.expectToken)) return this.send(ws, { op: "refused", ...idf, reason: "bad-header" });
-    if (payload.byteLength > REGISTER_MAX_BYTES) return this.send(ws, { op: "over-limit", ...idf, why: "register" });
+    if (!isRegisterKey(h.key) || !isCount(h.expectToken)) return void this.send(ws, { op: "refused", ...idf, reason: "bad-header" });
+    if (payload.byteLength > REGISTER_MAX_BYTES) return void this.send(ws, { op: "over-limit", ...idf, why: "register" });
     const cur = this.q(`SELECT tok, v FROM regs WHERE k=?`, h.key)[0];
     const curTok = cur ? Number(cur.tok) : 0;
     if (curTok !== h.expectToken) {
-      return this.send(ws, { op: "conflict", ...idf, token: curTok, len: cur ? (cur.v as ArrayBuffer).byteLength : 0 }, cur ? new Uint8Array(cur.v as ArrayBuffer) : null);
+      return void this.send(ws, { op: "conflict", ...idf, token: curTok, len: cur ? (cur.v as ArrayBuffer).byteLength : 0 }, cur ? new Uint8Array(cur.v as ArrayBuffer) : null);
     }
-    if (!cur && Number(this.q(`SELECT count(*) n FROM regs`)[0]!.n) >= MAX_REGISTERS) return this.send(ws, { op: "over-limit", ...idf, why: "register" });
+    if (!cur && Number(this.q(`SELECT count(*) n FROM regs`)[0]!.n) >= MAX_REGISTERS) return void this.send(ws, { op: "over-limit", ...idf, why: "register" });
     // WHY registers count toward the set's storage ceiling (finding 4): up to 4096 x 16 KiB = 64 MiB sat outside every
     // cap. Counted as key + value bytes; an overwrite only counts the change, and a shrinking write is always allowed.
     const newSize = TEXT.encode(h.key).length + payload.byteLength;
     const oldSize = cur ? TEXT.encode(h.key).length + (cur.v as ArrayBuffer).byteLength : 0;
-    if (newSize > oldSize && this.totalBytes() + (newSize - oldSize) > this.cap()) return this.send(ws, { op: "over-limit", ...idf, why: "set", fill: this.fillOf(this.totalBytes()) });
+    if (newSize > oldSize && this.totalBytes() + (newSize - oldSize) > this.cap()) return void this.send(ws, { op: "over-limit", ...idf, why: "set", fill: this.fillOf(this.totalBytes()) });
+    if (this.mode === "open" && newSize > oldSize) {
+      const total = this.totalBytes() + (newSize - oldSize);
+      if (this.wantReserved(total) > this.reservedNow()) {
+        if (again === null) return { total };
+        return void this.send(ws, { op: "over-limit", ...idf, why: "set", fill: "full" });
+      }
+    }
     this.metaSet("total_bytes", Math.max(0, this.totalBytes() + newSize - oldSize));
     const rev = this.metaNum("rev", 0) + 1;
     this.metaSet("rev", rev);
@@ -1107,47 +1166,80 @@ export class MeshRelayRoom {
   private idleLimit(): number {
     return this.mode === "open" && this.metaNum("paired") !== 1 ? UNPAIRED_IDLE_ERASE_MS : SET_IDLE_ERASE_MS;
   }
+  // ---- the per-object lock (second review M1). Everything in public mode that touches the registry or the reservation runs one at a time, in the
+  // order it arrived: holds, register writes, the reconcile after each message, the alarm's reconcile, and the registry reports. WHY: an await on the
+  // database does not hold the input gate, so without this two pipelined holds could swap order, reserve twice or race a reconcile. NEVER entered
+  // outside public mode, and never re-entered from inside itself.
+  private lockChain: Promise<unknown> = Promise.resolve();
+  private locked<T>(fn: () => Promise<T>): Promise<T> {
+    const run = this.lockChain.then(fn, fn);
+    this.lockChain = run.catch(() => undefined);
+    return run;
+  }
   // Registry bookkeeping (public mode only). Not state: forgotten on hibernation, which only means one extra write later.
   private queued: { connected?: boolean; paired?: boolean; bytes?: number } = {};
   private registry(f: { connected?: boolean; paired?: boolean; bytes?: number }): void {
     if (this.mode === "open") this.queued = { ...this.queued, ...f };
   }
+  /** Must be called inside the lock (public mode). Reads no storage at all outside public mode. */
   private async flushRegistry(): Promise<void> {
-    const f = this.queued, room = this.metaText("room");
+    if (this.mode !== "open") return;
+    const f = this.queued;
     this.queued = {};
-    if (this.mode !== "open" || !room || Object.keys(f).length === 0) return;
+    if (Object.keys(f).length === 0) return;
+    const room = this.metaText("room");
+    if (!room) return;
     await reportRoom(this.env, room, f, this.now());
   }
   private reportedSignIn = false;
-  // ---- byte reservations (second review M1). `reserved` (stored, survives hibernation) is the amount of the relay-wide byte budget this set holds;
-  // it equals mesh_rooms.bytes for this room. It covers the bytes ABOVE the free floor, rounded up to whole chunks.
+  // ---- byte reservations. `reserved` (stored, survives hibernation) is the amount of the relay-wide byte budget this set holds; it should equal
+  // mesh_rooms.bytes for this room. It covers the bytes ABOVE the free floor, rounded up to whole chunks. It is written ABSOLUTELY (second review
+  // S1/S2): "set my reservation to X if the total still fits", so repeating a write after a lost reply is harmless and heals an earlier leak.
   private reservedNow(): number { return this.metaNum("reserved", 0); }
   private wantReserved(total: number): number { return Math.ceil(Math.max(0, total - PUBLIC_UNPAIRED_CAP_BYTES) / RESERVE_CHUNK_BYTES) * RESERVE_CHUNK_BYTES; }
-  /** Make sure `need` total bytes may be stored. true = go ahead (reserved if it had to be). Fails closed above the floor if the registry cannot answer. */
-  private async ensureReserved(need: number, exempt: boolean): Promise<boolean> {
-    const want = this.wantReserved(need), have = this.reservedNow();
-    if (want <= have) return true;
+  /** Sets this set's reservation to `want`. "ok" = done, "full" = it does not fit the budget, "down" = the registry did not answer in 5 s. Inside the lock.
+   *  `exempt` (roster holds, and topping up bytes that already exist) may go to 110% of the budget. */
+  private async setAbsolute(want: number, exempt: boolean): Promise<"ok" | "full" | "down"> {
     const room = this.metaText("room");
-    if (!room) return false;
+    if (!room) return "down";
     const c = ceilings(this.env).bytes;
+    const limit = exempt ? Math.floor(c * EXEMPT_CEILING_FACTOR) : c;
+    let timer: ReturnType<typeof setTimeout> | undefined;
     try {
-      if (!(await reserveBytes(this.env, room, want - have, exempt ? Math.floor(c * EXEMPT_CEILING_FACTOR) : c))) return false;
-    } catch { return false; }
-    this.metaSet("reserved", want);
-    // arm the trailing release now, so a burst followed by silence is still settled (see reconcileReservation)
-    await this.armAt(this.now() + RESERVE_REPORT_MS);
-    return true;
+      const out = await Promise.race([
+        setReservation(this.env, room, want, limit),
+        new Promise<never>((_, rej) => { timer = setTimeout(() => rej(new Error("registry timeout")), 5000); }),
+      ]);
+      if (out === "full") return "full";
+      if (out === "norow") {
+        // The registry lost this room's row but this object holds a live roster: the object is the truth, so it re-lists itself (missing row: report, do not loop).
+        if (this.metaNum("retired", 0) === 1 || this.rosterRowCount() === 0) return "down";
+        await relistLive(this.env, room, this.now(), { paired: this.metaNum("paired") === 1, bytes: want });
+      }
+      this.metaSetIfChanged("reserved", want);
+      if (want > 0) await this.dueIn(RESERVE_REPORT_MS);                   // the trailing settle: armed whenever bytes are reserved, so silence cannot leave them held
+      return "ok";
+    } catch { return "down"; } finally { if (timer) clearTimeout(timer); }
   }
-  /** Give back reserved chunks that are no longer needed. `final` (the trailing alarm) gives back any amount; otherwise only whole chunks, at once.
-   *  WHY both: delivery frees bytes at the end of a burst with no later message, so a trailing alarm settles it; and a big free is not held for 10 minutes. */
+  /** Settle the reservation against what is stored now (inside the lock). It gives back freed bytes (whole chunks at once; any amount when `final`, the
+   *  trailing alarm) AND tops up bytes that exist but were never reserved. It re-arms the alarm only when a retry could help: not when the budget is
+   *  full (the next write retries) and not after six failed tries in a row (the alarm must never loop for ever). */
   private async reconcileReservation(final: boolean): Promise<void> {
-    const room = this.metaText("room"), have = this.reservedNow();
-    if (this.mode !== "open" || !room || have === 0) return;
-    const want = this.wantReserved(this.totalBytes());
-    if (have > want && (final || have - want >= RESERVE_CHUNK_BYTES)) {
-      try { if (await setReserved(this.env, room, want)) this.metaSet("reserved", want); } catch { /* the alarm retries */ }
-    }
-    if (this.reservedNow() !== want) await this.armAt(this.now() + RESERVE_REPORT_MS);
+    if (this.mode !== "open" || !this.metaText("room")) return;
+    const have = this.reservedNow(), want = this.wantReserved(this.totalBytes());
+    if (have === want) { this.metaSetIfChanged("reserve_due", 0); this.metaSetIfChanged("reserve_fails", 0); return; }
+    if (have > want && !final && have - want < RESERVE_CHUNK_BYTES) return void (await this.dueIn(RESERVE_REPORT_MS)); // a small remainder waits for the trailing alarm
+    const out = await this.setAbsolute(want, true);
+    if (out === "ok") { this.metaSetIfChanged("reserve_due", 0); this.metaSetIfChanged("reserve_fails", 0); return; }
+    if (out === "full") { this.metaSetIfChanged("reserve_due", 0); return; }       // cannot be fixed now; the next write retries
+    const fails = this.metaNum("reserve_fails", 0) + 1;
+    this.metaSet("reserve_fails", fails);
+    if (fails < 6) await this.dueIn(RESERVE_REPORT_MS); else this.metaSetIfChanged("reserve_due", 0);
+  }
+  private async dueIn(ms: number): Promise<void> {
+    const at = this.now() + ms;
+    this.metaSet("reserve_due", at);
+    await this.armAt(at);
   }
   /** The hourly sweep's question (src/mesh/registry.ts): "by YOUR clock, are you idle past your limit?" Answers "gone" (erased now, or nothing here
    *  to keep) or "alive". WHY the object decides: its own last_connect and live sockets are the truth; the registry's last_seen is only a hint. */
@@ -1159,8 +1251,7 @@ export class MeshRelayRoom {
     if (this.rosterRowCount() === 0) { await this.abandonAsync(); return new Response("gone"); }
     if (this.authedSockets().length === 0 && now - this.metaNum("last_connect", now) > this.idleLimit()) { await this.eraseAsync(); return new Response("gone"); }
     // Alive: this object is the truth, so it repairs its own registry row (review M3).
-    this.registry({ connected: true, paired: this.metaNum("paired") === 1, bytes: this.reservedNow() });
-    await this.flushRegistry();
+    await this.locked(async () => { this.registry({ connected: true, paired: this.metaNum("paired") === 1, bytes: this.reservedNow() }); await this.flushRegistry(); });
     return new Response("alive");
   }
   /** Asked only after a caller proved the key for this room (create.ts): does this object hold a live roster? Answers its size so the registry row is right. */
@@ -1216,14 +1307,13 @@ export class MeshRelayRoom {
       this.broadcast({ op: "released", g: String(o.g), throughSeq: Number(o.s) });
     }
     // WHY here, after the expiries above freed their bytes: the trailing settle of the byte reservation (the final value is never left unsent).
-    await this.reconcileReservation(true);
-    await this.flushRegistry();
+    if (this.mode === "open") await this.locked(async () => { await this.reconcileReservation(true); await this.flushRegistry(); });
     const oldestControl = this.q(`SELECT min(f.t) m FROM frames f JOIN groups gr ON gr.g=f.g WHERE gr.has_line=0`)[0]!.m;
     // Next wake: the oldest remaining group's expiry, an unauthenticated deadline, or the 90-day idle check, whichever is sooner.
     const oldest = this.q(`SELECT min(last_line_at) m FROM groups WHERE bytes>0 AND has_line=1`)[0]!.m;
     const idleAt = this.metaNum("last_connect", now) + this.idleLimit();
     const next = Math.min(oldest === null ? Infinity : Number(oldest) + GROUP_TTL_MS, oldestControl === null ? Infinity : Number(oldestControl) + CONTROL_FRAME_TTL_MS + 1, idleAt, nextUnauth ?? Infinity,
-      this.mode === "open" && this.reservedNow() !== this.wantReserved(this.totalBytes()) ? now + RESERVE_REPORT_MS : Infinity);
+      this.mode === "open" && this.metaNum("reserve_due", 0) > now ? this.metaNum("reserve_due", 0) : Infinity);
     await this.state.storage.setAlarm(this.now() + Math.max(nextUnauth !== null ? 1000 : 60_000, next - now));
   }
 

@@ -81,7 +81,7 @@ export async function touchRegistered(env: Db, room: string, now: number): Promi
  *  impossible: someone with thousands of networks can still use the whole cap. Turnstile (a human check) or creation backed by a sign-in are the
  *  stronger options and are the owner's decision.
  *  An already-listed room is answered first ("exists") without touching any of this. */
-export async function registerRoom(env: Db & Pick<Env, "MESH_MAX_SETS" | "MESH_MAX_BYTES" | "MESH_MAX_CREATES_PER_HOUR">, room: string, now: number, net = "unknown"): Promise<"created" | "exists" | "full"> {
+export async function registerRoom(env: Db & Pick<Env, "MESH_MAX_SETS" | "MESH_MAX_BYTES" | "MESH_MAX_CREATES_PER_HOUR">, room: string, now: number, net = "unknown"): Promise<"created" | "exists" | "full" | "busy"> {
   if (await roomRegistered(env, room)) return "exists";
   const c = ceilings(env);
   const since = now - 3_600_000;
@@ -102,11 +102,16 @@ export async function registerRoom(env: Db & Pick<Env, "MESH_MAX_SETS" | "MESH_M
     ]);
     return r!.meta.changes > 0;
   };
+  const refusal = async (): Promise<"full" | "busy"> => {
+    // "full" = a real ceiling (sets or bytes): wait for space. "busy" = the creation limits (hourly cap, a network's share, a pause): try again later.
+    const t = await env.DB.prepare("SELECT sets, bytes FROM mesh_totals WHERE id=1").first<{ sets: number; bytes: number }>();
+    return t && t.sets < c.sets && t.bytes < c.bytes ? "busy" : "full";
+  };
   if (await attempt()) return "created";
   if (await roomRegistered(env, room)) return "exists";
   // S2: a missing totals row would make every attempt read as "full" for ever, silently. Repair it once and try again.
-  if (await ensureTotals(env)) return (await attempt()) ? "created" : (await roomRegistered(env, room)) ? "exists" : "full";
-  return "full";
+  if (await ensureTotals(env)) return (await attempt()) ? "created" : (await roomRegistered(env, room)) ? "exists" : await refusal();
+  return await refusal();
 }
 
 /** Inserts the totals row if it is missing (true = it was). Recomputed from the rooms by `reconcileTotals`. */
@@ -115,26 +120,28 @@ export async function ensureTotals(env: Db): Promise<boolean> {
   return r.meta.changes > 0;
 }
 
-/** Hourly: make the totals row equal the rooms table (a missing row is created). Returns how far the stored numbers had drifted. */
-export async function reconcileTotals(env: Db): Promise<{ repaired: boolean; setsDrift: number; bytesDrift: number }> {
+/** Hourly: make the totals row equal the rooms table (a missing row is created). ONE statement compares and fixes, so a row that is changing
+ *  under it cannot raise a false alarm: `drifted` is true only if the stored numbers really differed at the moment of the fix. The sizes of the
+ *  drift come from an earlier read and are only indicative. */
+export async function reconcileTotals(env: Db): Promise<{ repaired: boolean; drifted: boolean; setsDrift: number; bytesDrift: number }> {
   const repaired = await ensureTotals(env);
   const t = await env.DB.prepare("SELECT sets, bytes FROM mesh_totals WHERE id=1").first<{ sets: number; bytes: number }>();
   const a = await env.DB.prepare("SELECT COUNT(*) AS n, COALESCE(SUM(bytes),0) AS b FROM mesh_rooms").first<{ n: number; b: number }>();
-  const setsDrift = Math.abs((t?.sets ?? 0) - (a?.n ?? 0)), bytesDrift = Math.abs((t?.bytes ?? 0) - (a?.b ?? 0));
-  if (setsDrift || bytesDrift) await env.DB.prepare("UPDATE mesh_totals SET sets=?, bytes=? WHERE id=1").bind(a?.n ?? 0, a?.b ?? 0).run();
-  return { repaired, setsDrift, bytesDrift };
+  const fix = await env.DB.prepare(
+    `UPDATE mesh_totals SET sets=(SELECT COUNT(*) FROM mesh_rooms), bytes=(SELECT COALESCE(SUM(bytes),0) FROM mesh_rooms)
+      WHERE id=1 AND (sets <> (SELECT COUNT(*) FROM mesh_rooms) OR bytes <> (SELECT COALESCE(SUM(bytes),0) FROM mesh_rooms))`
+  ).run();
+  return { repaired, drifted: fix.meta.changes > 0, setsDrift: Math.abs((t?.sets ?? 0) - (a?.n ?? 0)), bytesDrift: Math.abs((t?.bytes ?? 0) - (a?.b ?? 0)) };
 }
 
-/** Takes `amount` more bytes of the relay-wide budget for this room, only if the total stays at or under `limit`. One statement: the check and
- *  the raise cannot be split by another set, and the totals trigger moves the total with the row, so nothing is counted twice. */
-export async function reserveBytes(env: Db, room: string, amount: number, limit: number): Promise<boolean> {
-  const r = await env.DB.prepare("UPDATE mesh_rooms SET bytes = bytes + ?1 WHERE room = ?2 AND (SELECT bytes FROM mesh_totals WHERE id=1) + ?1 <= ?3").bind(amount, room, limit).run();
-  return r.meta.changes > 0;
-}
-/** Sets this room's reservation to exactly `bytes` (giving back what is no longer needed). false = the room has no row. */
-export async function setReserved(env: Db, room: string, bytes: number): Promise<boolean> {
-  const r = await env.DB.prepare("UPDATE mesh_rooms SET bytes = ?1 WHERE room = ?2").bind(bytes, room).run();
-  return r.meta.changes > 0;
+/** ABSOLUTE and idempotent (second review S1/S2): sets this room's reservation to exactly `want`, provided the relay-wide total with this room's
+ *  old amount swapped for `want` stays at or under `limit` (a decrease always fits). One statement: the check and the write cannot be split by another
+ *  set, the totals trigger moves the total with the row, and repeating it after a lost reply writes the same value, so a retry can neither double
+ *  count nor leak (and it heals an earlier leak). "norow" = this room has no registry row; "full" = it does not fit. */
+export async function setReservation(env: Db, room: string, want: number, limit: number): Promise<"ok" | "full" | "norow"> {
+  const r = await env.DB.prepare("UPDATE mesh_rooms SET bytes = ?1 WHERE room = ?2 AND (?1 <= bytes OR (SELECT bytes FROM mesh_totals WHERE id=1) - bytes + ?1 <= ?3)").bind(want, room, limit).run();
+  if (r.meta.changes > 0) return "ok";
+  return (await roomRegistered(env, room)) ? "full" : "norow";
 }
 
 /** A room whose OBJECT holds a roster is re-listed whatever the ceilings say (review M3): the object is the truth, and refusing it would lock a
@@ -174,6 +181,14 @@ export async function registryTotals(env: Db, now = Date.now()): Promise<{ sets:
   return { sets: r?.sets ?? 0, bytes: r?.bytes ?? 0, createdThisHour: c?.n ?? 0 };
 }
 
+/** Rows the sweep asks about per run. WHY 12 by default: an unknown plan may allow only 50 subrequests per scheduled run, and each row costs a Durable Object
+ *  call plus one or two database calls. On the paid plan (1,000 per run) set MESH_SWEEP_BATCH to about 200 (see the switch-on checklist in wrangler.toml). */
+export const DEFAULT_SWEEP_BATCH = 12;
+export function sweepBatch(env: { MESH_SWEEP_BATCH?: string }): number {
+  const n = Number(env.MESH_SWEEP_BATCH);
+  return Number.isInteger(n) && n > 0 && n <= 1000 ? n : DEFAULT_SWEEP_BATCH;
+}
+
 /** The hourly sweep (called from the hourly cron). Returns how many rooms it erased/dropped.
  *  A row is ASKED ABOUT (its object is asked "are you idle by your own clock?") when
  *    - it never connected, is over an hour old and has not been seen for an hour; or
@@ -182,10 +197,10 @@ export async function registryTotals(env: Db, now = Date.now()): Promise<{ sets:
  *  The OBJECT decides. "gone" (nothing to keep, or erased now) removes the row; "alive" means the object repairs its own row (connected, paired,
  *  bytes) and the row stays: a live set's row is NEVER deleted on the registry's say-so. There is no early purge under pressure (owner/review: it
  *  erased honest sets).
- *  Fairness: oldest first, at most `batch` (200) per run and a time budget (20 s), and a row whose object could not be reached backs off for
+ *  Fairness: oldest first, at most `batch` (default 12, from MESH_SWEEP_BATCH) per run and a time budget (20 s), and a row whose object could not be reached backs off for
  *  three hours. SUBREQUEST LIMIT TO BE CONFIRMED: each asked row costs one Durable Object call plus one or two database calls; a scheduled run is
  *  allowed 1,000 subrequests on the paid plan and 50 on the free one, so 200 rows is within the paid limit only. */
-export async function sweepRegistry(env: Db & Pick<Env, "MESH_RELAY" | "APP_ANALYTICS">, now: number, batch = 200, budgetMs = 20_000): Promise<number> {
+export async function sweepRegistry(env: Db & Pick<Env, "MESH_RELAY" | "APP_ANALYTICS"> & { MESH_SWEEP_BATCH?: string }, now: number, batch = sweepBatch(env), budgetMs = 20_000): Promise<number> {
   let n = 0;
   const started = Date.now();
   await env.DB.prepare("DELETE FROM mesh_meets WHERE expires_at<?").bind(now).run();
@@ -204,7 +219,8 @@ export async function sweepRegistry(env: Db & Pick<Env, "MESH_RELAY" | "APP_ANAL
       if (res.status !== 200) throw new Error("not answered");
       gone = (await res.text()) === "gone";
     } catch {
-      await env.DB.prepare("UPDATE mesh_rooms SET retry_at=? WHERE room=?").bind(now + SWEEP_BACKOFF_MS, room).run();
+      // its own try: a database failure here must not abort the rest of the sweep
+      try { await env.DB.prepare("UPDATE mesh_rooms SET retry_at=? WHERE room=?").bind(now + SWEEP_BACKOFF_MS, room).run(); } catch { /* asked again next hour */ }
       continue;
     }
     if (gone) { await forgetRoom(env, room); n++; meshCount(env, "erase", "idle"); }

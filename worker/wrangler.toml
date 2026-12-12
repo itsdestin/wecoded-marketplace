@@ -64,10 +64,11 @@ simple = { limit = 20, period = 60 }
 #   1. The rate-limit namespace ids 1032 and 1033 are not used by another Worker. NOTE: reusing an id more likely SHARES one counter with that
 #      other Worker (relay traffic and the other limiter would eat each other's allowance) than fails the deploy; confirm either way.
 #   2. Rate-limit bindings are available on this plan (EVENT_RATE_LIMITER already works, so very likely yes).
-#   3. Migrations 0013, 0014 and 0015 (D1 tables mesh_rooms, mesh_totals, mesh_meets, mesh_create_log and their triggers) are accepted on the
-#      production database. They only add tables.
+#   3. Migrations 0013, 0014 and 0015 are accepted on the production database. They ADD tables (mesh_rooms, mesh_totals, mesh_meets,
+#      mesh_create_log), TRIGGERS (they keep the one-row totals in step with the rooms) and INDEXES; nothing existing is changed.
 #   4. The Worker secret MESH_CHALLENGE_SECRET (16+ random characters) is set. Do not put it in [vars].
-#   5. The plan is paid, and the price per GiB-month used in src/mesh/registry.ts is confirmed.
+#   5. The plan is paid, and the price per GiB-month used in src/mesh/registry.ts is confirmed. On the paid plan set MESH_SWEEP_BATCH = "200" (rows
+#      the hourly sweep asks about per run; the default 12 is safe under the 50-subrequest limit of an unknown plan, the paid limit is 1,000).
 #   6. (Optional, owner decision) the per-request "invocation" log line carries the URL path, which for the relay is a room id. Turning it off is
 #      `[observability.logs] invocation_logs = false` (key checked in wrangler's config-schema.json) but it is per Worker, so it also stops those
 #      lines for every other route. Not applied here.

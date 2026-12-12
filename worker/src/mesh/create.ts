@@ -19,7 +19,7 @@
 import type { Env } from "../types";
 import { bytesToHex, hexToBytes, isEd25519Point, randomHex, roomIdFor, verifyEd25519 } from "./auth";
 import { KEY_HEX, ROOM_HEX, SIG_HEX, isHex } from "./protocol";
-import { registerRoom, relistLive } from "./registry";
+import { registerRoom, relistLive, reportRoom } from "./registry";
 import { meshCount } from "./metrics";
 import { addressKey, limiterAllows, networkPrefix, meshMode, meshRelayEnabled, type RelayLimiter } from "./routes";
 
@@ -162,22 +162,31 @@ export async function handleMeshCreateRequest(req: Request, env: Env): Promise<R
   if (!(await isEd25519Point(signKey))) return refuse(env, 403, "bad-key");
   if (!(await verifyEd25519(signKey, createMessage(url.host, room, challenge), sig))) return refuse(env, 403, "bad-signature");
 
-  let r: "created" | "exists" | "full";
+  let r: "created" | "exists" | "full" | "busy";
   try { r = await registerRoom(env, room, now, await networkHash(secret, networkPrefix(req.headers.get("CF-Connecting-IP")))); } catch { return refuse(env, 503, "unavailable"); }
-  if (r === "full") {
-    // The ceilings refuse NEW sets, never a set that is alive (review M3). The caller has just proved it holds the key, so it may ask the
-    // object whether it holds a roster; if it does, the room is re-listed past the ceilings. A stranger cannot reach this without the proof.
-    try {
-      const res = await env.MESH_RELAY?.get(env.MESH_RELAY.idFromName(room)).fetch(new Request("https://mesh-relay.internal/relist-check", { headers: { "X-Mesh-Kind": "relist-check", "X-Mesh-Room": room } }));
-      if (res && res.status === 200) {
-        const live = (await res.json()) as { paired?: boolean; bytes?: number };
-        await relistLive(env, room, now, { paired: live.paired === true, bytes: Number(live.bytes) || 0 });
-        meshCount(env, "set_created", "relisted");
-        return json({ created: false, relisted: true });
-      }
-    } catch { return refuse(env, 503, "unavailable"); }
-    return refuse(env, 503, "ceiling"); // new sets only; a live set never gets here
+  // Ask the object about this room (only here, after the caller proved the key). WHY also after "created": the room may be a RE-listing of a live set
+  // whose old row was lost; the new row starts at 0 bytes while the object still holds a reservation, so the object's own figure is written in now
+  // (otherwise the total would stay understated until the object next changed its reservation).
+  const askObject = async (): Promise<{ paired: boolean; bytes: number } | null> => {
+    const res = await env.MESH_RELAY?.get(env.MESH_RELAY.idFromName(room)).fetch(new Request("https://mesh-relay.internal/relist-check", { headers: { "X-Mesh-Kind": "relist-check", "X-Mesh-Room": room } }));
+    if (!res || res.status !== 200) return null;
+    const live = (await res.json()) as { paired?: boolean; bytes?: number };
+    return { paired: live.paired === true, bytes: Math.max(0, Math.floor(Number(live.bytes) || 0)) };
+  };
+  if (r === "created") {
+    meshCount(env, "set_created");
+    try { const live = await askObject(); if (live) { await reportRoom(env, room, { connected: true, paired: live.paired, bytes: live.bytes }, now); return json({ created: false, relisted: true }); } } catch { /* the next absolute write by the object heals it */ }
+    return json({ created: true });
   }
-  if (r === "created") meshCount(env, "set_created");
-  return json({ created: r === "created" });
+  if (r === "full" || r === "busy") {
+    // The limits refuse NEW sets, never a set that is alive. The caller has just proved it holds the key, so it may ask the object whether it
+    // holds a roster; if it does, the room is re-listed past the limits. A stranger cannot reach this without the proof.
+    try {
+      const live = await askObject();
+      if (live) { await relistLive(env, room, now, live); meshCount(env, "set_created", "relisted"); return json({ created: false, relisted: true }); }
+    } catch { return refuse(env, 503, "unavailable"); }
+    // "ceiling" = a real ceiling (sets or bytes): space has to be freed. "busy" = the creation limits (hourly cap, this network's share, a pause): try again later.
+    return r === "full" ? refuse(env, 503, "ceiling") : (() => { const x = refuse(env, 429, "busy"); x.headers.set("Retry-After", "600"); return x; })();
+  }
+  return json({ created: false });
 }

@@ -15,7 +15,7 @@ export async function meshHourly(env: Env, now: number): Promise<Alarm[]> {
   meshCount(env, "bytes_held", "", t.bytes);
   const c = ceilings(env);
   const alarms: Alarm[] = [];
-  if (fix.repaired || fix.setsDrift > 0 || fix.bytesDrift > 0) {
+  if (fix.repaired || fix.drifted) {
     alarms.push({ key: "mesh-totals-drift", priority: "default", title: "The device-sync relay's counters needed repair",
       detail: `totals row ${fix.repaired ? "was missing and was rebuilt" : "present"}; drift sets ${fix.setsDrift}, bytes ${fix.bytesDrift}` });
   }

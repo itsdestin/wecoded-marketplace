@@ -9,6 +9,7 @@ import { bytesToHex, randomHex } from "../src/mesh/auth";
 import { DAY_MS } from "../src/mesh/protocol";
 import { CHALLENGE_TTL_MS, createMessage, makeChallenge, powBits, powOk } from "../src/mesh/create";
 import { MeshRelayRoom } from "../src/mesh/relay-room";
+import { DEFAULT_SWEEP_BATCH, sweepBatch } from "../src/mesh/registry";
 import { DEFAULT_MAX_BYTES, DEFAULT_MAX_SETS, PUBLIC_UNPAIRED_CAP_BYTES, reportRoom, sweepRegistry } from "../src/mesh/registry";
 import { _resetListedCacheForTests, addressKey, networkPrefix, stripInternalHeaders } from "../src/mesh/routes";
 import { SET_CAP_BYTES } from "../src/mesh/protocol";
@@ -419,11 +420,12 @@ describe("M1: lockout levers", () => {
     expect((await as("1.1.1.1", a, tiny)).status).toBe(200);
     expect((await as("2.2.2.2", b, tiny)).status).toBe(200);
     const refused = await as("3.3.3.3", c, tiny);
-    expect(refused.status).toBe(503);
-    expect(((await refused.json()) as any).error).toBe("ceiling");
+    expect(refused.status).toBe(429);
+    expect(((await refused.json()) as any).error).toBe("busy");
+    expect(refused.headers.get("Retry-After")).toBe("600");
     expect((await as("1.1.1.1", a, tiny)).status).toBe(200);              // already listed: no new slot needed
     await env.DB.prepare("UPDATE mesh_create_log SET at = at - 1800000 WHERE rowid = (SELECT MIN(rowid) FROM mesh_create_log)").run();
-    expect((await as("3.3.3.3", c, tiny)).status).toBe(503);              // half an hour on: the oldest has not slid out yet (still within the hour)
+    expect((await as("3.3.3.3", c, tiny)).status).toBe(429);              // half an hour on: the oldest has not slid out yet (still within the hour)
     await env.DB.prepare("UPDATE mesh_create_log SET at = at - 3000000 WHERE rowid = (SELECT MIN(rowid) FROM mesh_create_log)").run();
     expect((await as("3.3.3.3", c, tiny)).status).toBe(200);              // the oldest slid out: ONE slot opens, not a whole new hour
     void e;
@@ -433,7 +435,7 @@ describe("M1: lockout levers", () => {
     await inRoom(room, (r) => { r.mode = "open"; });
     const paused = openEnv({ MESH_MAX_CREATES_PER_HOUR: "0" });
     const fresh = await newDevice();
-    expect((await create(fresh, paused)).status).toBe(503);
+    expect((await create(fresh, paused)).status).toBe(429);
     expect(await rowOf(fresh.room)).toBeNull();
     expect(await (await create(devices[0]!, paused)).json()).toEqual({ created: false, relisted: true });
   });
@@ -442,22 +444,22 @@ describe("M1: lockout levers", () => {
     const ds = await Promise.all([1, 2, 3, 4].map(() => newDevice()));
     expect((await create(ds[0]!, e, {}, "9.9.9.1")).status).toBe(200);
     expect((await create(ds[1]!, e, {}, "9.9.9.200")).status).toBe(200);  // same /24
-    expect((await create(ds[2]!, e, {}, "9.9.9.77")).status).toBe(503);   // same /24: third
+    expect((await create(ds[2]!, e, {}, "9.9.9.77")).status).toBe(429);   // same /24: third
     expect((await create(ds[3]!, e, {}, "8.8.8.8")).status).toBe(200);    // another network
     // IPv6: the whole /48 is one network
     const six = await Promise.all([1, 2, 3].map(() => newDevice()));
     expect((await create(six[0]!, e, {}, "2001:db8:aaaa:1::1")).status).toBe(200);
     expect((await create(six[1]!, e, {}, "2001:db8:aaaa:2::1")).status).toBe(200);
-    expect((await create(six[2]!, e, {}, "2001:db8:aaaa:ffff::9")).status).toBe(503);
+    expect((await create(six[2]!, e, {}, "2001:db8:aaaa:ffff::9")).status).toBe(429);
   });
   it("a quarter of the cap is a lane only for networks with no creation this hour", async () => {
     const e = openEnv({ MESH_MAX_CREATES_PER_HOUR: "8" });                // general lane 6, per network 1 (10% of 8, min 1)
     const ds = await Promise.all(Array.from({ length: 9 }, () => newDevice()));
     for (let i = 0; i < 6; i++) expect((await create(ds[i]!, e, {}, `10.0.${i}.1`)).status).toBe(200);
-    expect((await create(ds[6]!, e, {}, "10.0.0.2")).status).toBe(503);   // a network already used: general lane is full
+    expect((await create(ds[6]!, e, {}, "10.0.0.2")).status).toBe(429);   // a network already used: general lane is full
     expect((await create(ds[6]!, e, {}, "10.0.6.1")).status).toBe(200);   // a NEW network: the reserved lane
     expect((await create(ds[7]!, e, {}, "10.0.7.1")).status).toBe(200);
-    expect((await create(ds[8]!, e, {}, "10.0.8.1")).status).toBe(503);   // cap of 8 reached
+    expect((await create(ds[8]!, e, {}, "10.0.8.1")).status).toBe(429);   // cap of 8 reached
   });
   it("what is stored about a network is a keyed hash that expires in an hour, never an address", async () => {
     const d = await newDevice();
@@ -795,5 +797,216 @@ describe("third pass: addresses, the 50% alarm, the removed pressure purge, the 
     expect(out.cap).toBe(PUBLIC_UNPAIRED_CAP_BYTES);
     expect(out.tag).toMatch(/^[0-9a-f]{8}$/);
     expect(room.startsWith(out.tag)).toBe(false);
+  });
+});
+
+
+// ====================== fourth pass: the per-object lock and absolute reservations ======================
+const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+/** A database stand-in that can be slow, counted, lose a reply, or fail. It wraps the real test database. */
+function stubDb(o: { delay?: number; calls?: string[]; lostReplies?: number; fail?: boolean } = {}) {
+  let lost = o.lostReplies ?? 0;
+  const wrap = (st: any, sql: string) => {
+    const go = (name: "run" | "first" | "all") => async () => {
+      if (o.fail) throw new Error("D1 down");
+      if (o.delay) await sleep(o.delay);
+      const out = await st[name]();
+      if (name === "run" && lost > 0 && /^UPDATE mesh_rooms SET bytes = \?1/.test(sql)) { lost--; throw new Error("reply lost"); }
+      return out;
+    };
+    return { run: go("run"), first: go("first"), all: go("all") };
+  };
+  return { prepare: (sql: string) => { o.calls?.push(sql); const st = env.DB.prepare(sql); return { bind: (...a: any[]) => wrap(st.bind(...a), sql), ...wrap(st, sql) }; }, batch: async (x: any) => env.DB.batch(x) } as any;
+}
+const useDb = (room: string, db: any) => inRoom(room, (r: any) => { r.env = { ...env, DB: db }; });
+const pairedOpenSet = async (names = ["a", "b"]) => {
+  const set = await makeSet(names);
+  await inRoom(set.room, (r) => { r.mode = "open"; });
+  await liveSetRow(set.room, { connected: 1 });
+  return set;
+};
+/** Put a set just over its free floor so the NEXT hold needs a reservation. */
+const fillToFloor = async (set: { devices: Device[]; conns: Conn[] }, g = "chat:1") => { for (let i = 1; i <= 10; i++) await set.conns[0]!.call(holdHeader(set.devices[0]!, g, i, undefined, { line: true }) as any, bytesOf(1_000_000)); };
+const roomBytes = async (room: string) => (await rowOf(room)).bytes as number;
+const totalBytes = async () => Number((await env.DB.prepare("SELECT bytes FROM mesh_totals").first<any>()).bytes);
+
+describe("fourth pass: the lock", () => {
+  it("two pipelined holds across a SLOW reservation keep their order and both store (no false 'duplicate')", async () => {
+    const set = await pairedOpenSet();
+    await fillToFloor(set);
+    await useDb(set.room, stubDb({ delay: 120 }));
+    const c = set.conns[0]!, d = set.devices[0]!;
+    c.send({ ...(holdHeader(d, "chat:1", 11, undefined, { line: true }) as any), id: "h11" }, bytesOf(1_000_000));
+    c.send({ ...(holdHeader(d, "chat:1", 12, undefined, { line: true }) as any), id: "h12" }, bytesOf(1_000_000));
+    const r11 = await c.waitFor((m) => m.h.id === "h11"), r12 = await c.waitFor((m) => m.h.id === "h12");
+    expect(r11.h).toMatchObject({ op: "stored", seq: 11 });
+    expect(r12.h).toMatchObject({ op: "stored", seq: 12 });
+    expect(await roomBytes(set.room)).toBe(8 * 1024 * 1024);                   // reserved once, not twice
+  });
+  it("a device removed while its hold waits for the reservation gets nothing stored and is closed as removed", async () => {
+    const set = await pairedOpenSet();
+    await fillToFloor(set);
+    await useDb(set.room, stubDb({ delay: 200 }));
+    const before = await inRoom(set.room, (r: any) => r.totalBytes());
+    set.conns[0]!.send({ ...(holdHeader(set.devices[0]!, "chat:1", 11, undefined, { line: true }) as any), id: "late" }, bytesOf(1_000_000));
+    await sleep(40);
+    expect((await rosterRemove(set.conns[1]!, set.devices[0]!.dev)).h.op).toBe("ok");
+    await set.conns[0]!.waitClosed(3000);
+    await sleep(300);
+    expect(await inRoom(set.room, (r: any) => r.totalBytes())).toBeLessThanOrEqual(before);   // (the removed writer's frames are freed with it)
+    expect(await inRoom(set.room, (r: any) => r.sql.exec("SELECT count(*) n FROM frames WHERE seq>10 AND g='chat:1'").one().n)).toBe(0);
+  });
+  it("a LOST reply to the reservation, then a retry, leaves exactly one reservation (absolute, idempotent): no leak", async () => {
+    const set = await pairedOpenSet();
+    await fillToFloor(set);
+    await useDb(set.room, stubDb({ lostReplies: 1 }));
+    const c = set.conns[0]!, d = set.devices[0]!;
+    const first = await c.call(holdHeader(d, "chat:1", 11, undefined, { line: true }) as any, bytesOf(1_000_000));
+    expect(first.h).toMatchObject({ op: "refused", reason: "registry-unavailable" });   // the object could not tell; the app keeps the frame
+    expect(await roomBytes(set.room)).toBe(8 * 1024 * 1024);                              // but the registry did take it
+    const again = await c.call(holdHeader(d, "chat:1", 11, undefined, { line: true }) as any, bytesOf(1_000_000));
+    expect(again.h.op).toBe("stored");
+    expect(await roomBytes(set.room)).toBe(8 * 1024 * 1024);                              // the same value, not 16 MiB
+    expect(await totalBytes()).toBe(8 * 1024 * 1024);
+  });
+  it("registry down is a DIFFERENT answer from 'relay full'", async () => {
+    const set = await pairedOpenSet();
+    await fillToFloor(set);
+    await useDb(set.room, stubDb({ fail: true }));
+    const r = await set.conns[0]!.call(holdHeader(set.devices[0]!, "chat:1", 11, undefined, { line: true }) as any, bytesOf(1_000_000));
+    expect(r.h).toMatchObject({ op: "refused", reason: "registry-unavailable" });
+    expect((await set.conns[0]!.call(holdHeader(set.devices[0]!, "roster", 1, "b".repeat(32)) as any, bytesOf(100))).h.op).toBe("stored"); // under the floor: no registry needed
+  });
+  it("reg-set reserves like a hold, and is refused with the existing over-limit answer when the budget is spent", async () => {
+    const set = await pairedOpenSet();
+    await fillToFloor(set);                                                              // 10 MB: just under the 10 MiB floor (10.49 MB)
+    await env.DB.prepare("INSERT INTO mesh_rooms(room,created_at,last_seen,connected,paired,bytes) VALUES(?,?,?,1,1,?)").bind("dd".repeat(32), Date.now(), Date.now(), 100 * 1024 ** 3).run();
+    const big = new Uint8Array(16 * 1024).fill(3);
+    let refusedAt = -1;
+    for (let i = 0; i < 40 && refusedAt < 0; i++) {
+      const r = await set.conns[0]!.call({ op: "reg-set", key: `k:${i}`, expectToken: 0 }, big);
+      if (r.h.op === "over-limit") { refusedAt = i; expect(r.h).toMatchObject({ why: "set", fill: "full" }); }
+    }
+    expect(refusedAt).toBeGreaterThan(0);                                                // the first ones fit under the floor
+    await env.DB.prepare("UPDATE mesh_rooms SET bytes=0 WHERE room=?").bind("dd".repeat(32)).run();
+    expect((await set.conns[0]!.call({ op: "reg-set", key: "k:ok", expectToken: 0 }, big)).h.op).toBe("reg-ok");
+    expect(await roomBytes(set.room)).toBe(8 * 1024 * 1024);
+  });
+  it("a reconcile racing a reservation cannot undo it: after both, the registry equals what the object believes", async () => {
+    const set = await pairedOpenSet();
+    await fillToFloor(set);
+    await useDb(set.room, stubDb({ delay: 60 }));
+    const c = set.conns[0]!, d = set.devices[0]!;
+    for (let i = 11; i <= 14; i++) c.send({ ...(holdHeader(d, "chat:1", i, undefined, { line: true }) as any), id: `x${i}` }, bytesOf(1_000_000));
+    for (let i = 0; i < 4; i++) c.send({ op: "usage", id: `u${i}` });             // each message runs the reconcile in `finally`
+    for (let i = 11; i <= 14; i++) expect((await c.waitFor((m) => m.h.id === `x${i}`)).h.op).toBe("stored");
+    await sleep(500);
+    const believed = await inRoom(set.room, (r: any) => r.reservedNow());
+    expect(await roomBytes(set.room)).toBe(believed);
+    expect(await totalBytes()).toBe(believed);
+  });
+  it("a duplicate or refused hold makes NO database call", async () => {
+    const set = await pairedOpenSet();
+    await fillToFloor(set);
+    const calls: string[] = [];
+    await useDb(set.room, stubDb({ calls }));
+    const c = set.conns[0]!, d = set.devices[0]!;
+    expect((await c.call(holdHeader(d, "chat:1", 5, undefined, { line: true }) as any, bytesOf(1000))).h.op).toBe("duplicate");
+    expect((await c.call({ ...(holdHeader(d, "chat:1", 99, undefined, { line: true }) as any), session: "zz" }, bytesOf(1000))).h.op).toBe("refused");   // bad header
+    expect((await c.call(holdHeader(d, "chat:1", 98, undefined, { line: false }) as any, bytesOf(1000))).h.reason).toBe("group-class");
+    expect(calls).toEqual([]);
+  });
+  it("a first hold over the floor makes ONE reservation write, and the alarm never loops when it cannot be fixed", async () => {
+    const set = await pairedOpenSet();
+    await fillToFloor(set);
+    // data that exists but was never reserved, with the budget fully spent past 110%: the top-up cannot succeed
+    await inRoom(set.room, (r: any) => { r.metaSet("total_bytes", 40_000_000); });
+    await env.DB.prepare("INSERT INTO mesh_rooms(room,created_at,last_seen,connected,paired,bytes) VALUES(?,?,?,1,1,?)").bind("cc".repeat(32), Date.now(), Date.now(), 120 * 1024 ** 3).run();
+    await inRoom(set.room, (r) => r.alarm());
+    expect(await inRoom(set.room, (r: any) => r.metaNum("reserve_due", 0))).toBe(0);
+    const at = await (runInDurableObject as any)(stubFor(set.room), (_i: any, st: DurableObjectState) => st.storage.getAlarm());
+    expect(at === null || at - Date.now() > 24 * 3_600_000).toBe(true);        // not the 10-minute retry
+    // registry unreachable: it retries a few times, then stops
+    await useDb(set.room, stubDb({ fail: true }));
+    for (let i = 0; i < 8; i++) { await inRoom(set.room, (r) => { const base = Date.now(); r.now = () => base + (i + 1) * 3_600_000; }); await inRoom(set.room, (r) => r.alarm()); }
+    expect(await inRoom(set.room, (r: any) => r.metaNum("reserve_due", 0))).toBe(0);
+    expect(await inRoom(set.room, (r: any) => r.metaNum("reserve_fails", 0))).toBeGreaterThanOrEqual(6);
+    const stop = await (runInDurableObject as any)(stubFor(set.room), (_i: any, st: DurableObjectState) => st.storage.getAlarm());
+    expect(stop === null || stop - Date.now() > 24 * 3_600_000).toBe(true);        // no more 10-minute wake-ups
+  });
+  it("a missing registry row is re-listed by the object itself instead of looping", async () => {
+    const set = await pairedOpenSet();
+    await fillToFloor(set);
+    await env.DB.prepare("DELETE FROM mesh_rooms WHERE room=?").bind(set.room).run();
+    const r = await set.conns[0]!.call(holdHeader(set.devices[0]!, "chat:1", 11, undefined, { line: true }) as any, bytesOf(1_000_000));
+    expect(r.h.op).toBe("stored");
+    expect(await rowOf(set.room)).toMatchObject({ connected: 1, paired: 1, bytes: 8 * 1024 * 1024 });
+  });
+  it("a room re-created while its object still holds a reservation gets the object's figure written in (no understated total)", async () => {
+    const set = await pairedOpenSet();
+    await fillToFloor(set);
+    await set.conns[0]!.call(holdHeader(set.devices[0]!, "chat:1", 11, undefined, { line: true }) as any, bytesOf(1_000_000));
+    const held = await inRoom(set.room, (r: any) => r.reservedNow());
+    expect(held).toBe(8 * 1024 * 1024);
+    await env.DB.prepare("DELETE FROM mesh_rooms WHERE room=?").bind(set.room).run();
+    expect(await totalBytes()).toBe(0);
+    const res = await create(set.devices[0]!);                                           // the first device re-lists with its proof
+    expect(await res.json()).toEqual({ created: false, relisted: true });
+    expect(await roomBytes(set.room)).toBe(held);
+    expect(await totalBytes()).toBe(held);
+  });
+  it("outside public mode the object makes ZERO database calls and touches no registry state (allowlist and test-open alike)", async () => {
+    for (const mode of ["test-open", "allowlist"]) {
+      const { room, devices, conns } = await makeSet(["a", "b"]);
+      await inRoom(room, (r: any) => { r.mode = mode; });
+      const calls: string[] = [];
+      await useDb(room, stubDb({ calls, fail: true }));
+      const c = conns[0]!, d = devices[0]!;
+      for (let i = 1; i <= 12; i++) expect((await c.call(holdHeader(d, "chat:1", i, undefined, { line: true }) as any, bytesOf(1_000_000))).h.op).toBe("stored");
+      expect((await c.call({ op: "reg-set", key: "k:1", expectToken: 0 }, new Uint8Array(100))).h.op).toBe("reg-ok");
+      await c.call({ op: "usage" });
+      await inRoom(room, (r) => r.alarm());
+      await openMeeting(c);
+      for (const x of conns) x.ws.close(1000, "bye");
+      await sleep(30);
+      await inRoom(room, (r) => { const base = Date.now(); r.now = () => base + 100 * DAY_MS; });
+      await inRoom(room, (r) => r.alarm());                                              // the idle erase
+      expect(calls).toEqual([]);
+    }
+  });
+  it("the sweep asks about 12 rows by default (safe under 50 subrequests), more only when told", async () => {
+    expect(DEFAULT_SWEEP_BATCH).toBe(12);
+    expect(sweepBatch({})).toBe(12);
+    expect(sweepBatch({ MESH_SWEEP_BATCH: "200" })).toBe(200);
+    expect(sweepBatch({ MESH_SWEEP_BATCH: "0" })).toBe(12);
+    const rooms = Array.from({ length: 20 }, (_, i) => i.toString(16).padStart(2, "0").repeat(32));
+    for (const [i, r] of rooms.entries()) await env.DB.prepare("INSERT INTO mesh_rooms(room,created_at,last_seen,connected,paired) VALUES(?,?,?,1,0)").bind(r, 1000, 1000 + i).run();
+    let asked = 0;
+    const relay = { idFromName: (n: string) => n, get: () => ({ fetch: async () => { asked++; return new Response("gone"); } }) };
+    expect(await sweepRegistry(openEnv({ MESH_RELAY: relay }), Date.now())).toBe(12);
+    expect(asked).toBe(12);
+  });
+  it("a failure while backing off one row does not abort the sweep", async () => {
+    const rooms = ["01", "02"].map((x) => x.repeat(32));
+    for (const [i, r] of rooms.entries()) await env.DB.prepare("INSERT INTO mesh_rooms(room,created_at,last_seen,connected,paired) VALUES(?,?,?,1,0)").bind(r, 1000, 1000 + i).run();
+    const relay = { idFromName: (n: string) => n, get: (id: string) => ({ fetch: async () => { if (id === rooms[0]) throw new Error("down"); return new Response("gone"); } }) };
+    const flaky = { ...env, DB: { prepare: (sql: string) => { if (/SET retry_at/.test(sql)) throw new Error("D1 hiccup"); return env.DB.prepare(sql); }, batch: (x: any) => env.DB.batch(x) } };
+    expect(await sweepRegistry({ ...openEnv({ MESH_RELAY: relay }), DB: flaky.DB } as any, Date.now())).toBe(1);   // room 2 was still processed
+  });
+  it("reconcile is one atomic statement: a consistent registry raises no drift alarm, however often it runs", async () => {
+    const a = await newDevice();
+    await create(a);
+    for (let i = 0; i < 3; i++) expect((await meshHourly(openEnv(), Date.now())).map((x) => x.key)).not.toContain("mesh-totals-drift");
+  });
+  it("the pause and the other creation limits answer 'try later' (429), a real ceiling answers 503 'ceiling'", async () => {
+    const a = await newDevice(), b = await newDevice();
+    const paused = await create(a, openEnv({ MESH_MAX_CREATES_PER_HOUR: "0" }));
+    expect(paused.status).toBe(429);
+    expect(((await paused.json()) as any).error).toBe("busy");
+    await env.DB.prepare("DELETE FROM mesh_rooms").run();
+    await create(a);
+    const full = await create(b, openEnv({ MESH_MAX_SETS: "1" }));
+    expect(full.status).toBe(503);
+    expect(((await full.json()) as any).error).toBe("ceiling");
   });
 });
