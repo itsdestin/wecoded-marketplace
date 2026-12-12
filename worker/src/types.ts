@@ -34,6 +34,8 @@ export interface Env {
   // so eviction is reachable in a test run; production omits it and uses the
   // generous in-code rollout default (presence-room.ts STALE_DEFAULT_MS).
   PRESENCE_STALE_MS?: string;
+  // Friend-cache expiry in ms for the presence room; test-only override (default 30s).
+  PRESENCE_FRIEND_TTL_MS?: string;
   // Shared secret the catalog-ingest GitHub Action presents on
   // POST /admin/catalog/*. Set by CI (wrangler secret put); [env.test.vars]
   // carries a fixed test value. Empty/absent -> those routes answer 503.

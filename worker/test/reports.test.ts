@@ -82,7 +82,7 @@ describe("DELETE /admin/ratings/:user_id/:plugin_id", () => {
     expect(res.status).toBe(200);
 
     const row = await env.DB.prepare("SELECT hidden FROM ratings WHERE user_id=? AND plugin_id='foo'").bind(BADACTOR).first<{ hidden: number }>();
-    expect(row?.hidden).toBe(1);
+    expect(row?.hidden).toBe(2);
     const reportRow = await env.DB.prepare("SELECT resolution FROM reports WHERE id='r1'").first<{ resolution: string | null }>();
     expect(reportRow?.resolution).toBe("hidden");
   });

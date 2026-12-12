@@ -66,12 +66,16 @@ ratingRoutes.post("/ratings", requireAuth, async (c) => {
          stars = excluded.stars,
          review_text = excluded.review_text,
          updated_at = excluded.updated_at,
-         hidden = excluded.hidden`
+         -- WHY: hidden=2 means an admin removed this rating; re-posting must not make it public again.
+         hidden = CASE WHEN ratings.hidden = 2 THEN 2 ELSE excluded.hidden END`
     )
     .bind(userId, pluginId, stars, text, now, now, hidden)
     .run();
 
-  return c.json({ ok: true, hidden: hidden === 1 });
+  const row = await c.env.DB
+    .prepare("SELECT hidden FROM ratings WHERE user_id = ? AND plugin_id = ?")
+    .bind(userId, pluginId).first<{ hidden: number }>();
+  return c.json({ ok: true, hidden: (row?.hidden ?? hidden) !== 0 });
 });
 
 // Public listing of visible reviews for a plugin. No auth required — same as
@@ -133,9 +137,16 @@ ratingRoutes.get("/ratings/:plugin_id", async (c) => {
 ratingRoutes.delete("/ratings/:plugin_id", requireAuth, async (c) => {
   const pluginId = c.req.param("plugin_id");
   const userId = c.get("userId");
-  await c.env.DB
-    .prepare("DELETE FROM ratings WHERE user_id = ? AND plugin_id = ?")
-    .bind(userId, pluginId)
-    .run();
+  // WHY: an admin-removed row (hidden=2) must stay so delete + re-post cannot bypass the removal,
+  // but the author's delete still erases their review text, so their words really are gone (and
+  // out of their data export). Only the empty marker row remains.
+  await c.env.DB.batch([
+    c.env.DB
+      .prepare("UPDATE ratings SET review_text = NULL WHERE user_id = ? AND plugin_id = ? AND hidden = 2")
+      .bind(userId, pluginId),
+    c.env.DB
+      .prepare("DELETE FROM ratings WHERE user_id = ? AND plugin_id = ? AND hidden != 2")
+      .bind(userId, pluginId),
+  ]);
   return c.json({ ok: true });
 });
