@@ -11,7 +11,9 @@ CREATE TABLE item_reports (
   id               TEXT PRIMARY KEY,
   item_kind        TEXT NOT NULL CHECK (item_kind IN ('plugin', 'theme')),
   item_id          TEXT NOT NULL,
-  reporter_user_id TEXT NOT NULL,
+  -- ON DELETE CASCADE like reports.reporter_user_id: "Delete my account" is one DELETE FROM users that relies on
+  -- cascades (src/auth/account.ts), and the privacy policy promises reports you filed go with your account.
+  reporter_user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
   reason           TEXT,
   created_at       INTEGER NOT NULL,
   resolved_at      INTEGER,

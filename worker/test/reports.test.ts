@@ -141,6 +141,19 @@ describe("POST /reports/item", () => {
     expect((await post(token, { item_kind: "theme", item_id: "golden-sunbreak" })).status).toBe(200);
   });
 
+  it("keeps one open report per person per item: a repeat updates its reason, a resolved one allows a new report", async () => {
+    const reporter = await createTestAccount({ login: "repeat" });
+    const token = await issueTestSession(reporter);
+    const first = await (await post(token, { item_kind: "theme", item_id: "dup-theme", reason: "spam" })).json<{ id: string }>();
+    const second = await (await post(token, { item_kind: "theme", item_id: "dup-theme", reason: "spam, and a scam link" })).json<{ id: string }>();
+    expect(second.id).toBe(first.id);
+    const rows = await env.DB.prepare("SELECT reason FROM item_reports WHERE reporter_user_id = ?").bind(reporter.userId).all<{ reason: string }>();
+    expect(rows.results.map((r) => r.reason)).toEqual(["spam, and a scam link"]);
+    await env.DB.prepare("UPDATE item_reports SET resolved_at = 1 WHERE id = ?").bind(first.id).run();
+    const third = await (await post(token, { item_kind: "theme", item_id: "dup-theme" })).json<{ id: string }>();
+    expect(third.id).not.toBe(first.id);
+  });
+
   it("refuses an unknown kind, a missing or overlong id, and an overlong reason", async () => {
     const token = await issueTestSession(await createTestAccount({ login: "r3" }));
     const cases: Array<[unknown, string]> = [
@@ -166,10 +179,14 @@ describe("POST /reports/item", () => {
 });
 
 describe("admin item-report queue", () => {
-  const seed = async (id: string, resolved: number | null) => env.DB.prepare(
-    `INSERT INTO item_reports (id, item_kind, item_id, reporter_user_id, reason, created_at, resolved_at)
-     VALUES (?, 'plugin', 'foo', 'acct_reporter', 'spam', ?, ?)`
-  ).bind(id, 1000, resolved).run();
+  // The reporter must be a real account: item_reports.reporter_user_id cascades from users (deleted with the account).
+  const seed = async (id: string, resolved: number | null) => {
+    const reporter = await createTestAccount({ githubId: `rep-${id}`, login: `rep-${id}` });
+    await env.DB.prepare(
+      `INSERT INTO item_reports (id, item_kind, item_id, reporter_user_id, reason, created_at, resolved_at)
+       VALUES (?, 'plugin', 'foo', ?, 'spam', ?, ?)`
+    ).bind(id, reporter.userId, 1000, resolved).run();
+  };
 
   it("lists only open reports, to admins only", async () => {
     await seed("open1", null);

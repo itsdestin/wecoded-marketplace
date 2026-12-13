@@ -52,6 +52,19 @@ reportRoutes.post("/reports/item", requireAuth, async (c) => {
   if (body.item_id.length > 200) throw badRequest("item id too long");
   if (body.reason !== undefined && typeof body.reason !== "string") throw badRequest("reason must be text");
   if (body.reason && body.reason.length > 500) throw badRequest("reason too long");
+  // WHY one open report per person per item (fresh review F6): checkRateLimit() limits nothing on the live Worker
+  // (workers.dev has no Cache API — see the worker-backend rule), so repeats would otherwise pile into the admin
+  // queue. A repeat updates the open report's reason and answers with its id; a resolved report allows a new one.
+  const existing = await c.env.DB
+    .prepare("SELECT id FROM item_reports WHERE reporter_user_id = ? AND item_kind = ? AND item_id = ? AND resolved_at IS NULL")
+    .bind(reporter, body.item_kind, body.item_id)
+    .first<{ id: string }>();
+  if (existing) {
+    if (body.reason) {
+      await c.env.DB.prepare("UPDATE item_reports SET reason = ? WHERE id = ?").bind(body.reason, existing.id).run();
+    }
+    return c.json({ ok: true, id: existing.id });
+  }
   const id = randomToken(16);
   await c.env.DB
     .prepare(
