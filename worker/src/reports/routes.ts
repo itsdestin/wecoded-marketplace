@@ -36,6 +36,58 @@ reportRoutes.post("/reports", requireAuth, async (c) => {
   return c.json({ ok: true, id });
 });
 
+// POST /reports/item — any authed user flags a marketplace item (plugin or theme).
+// WHY (iPhone App Store deck Q-5; Apple requires reporting of content other people made): reviews could be
+// reported, items could not. Same sign-in and the SAME hourly bucket as review reports, so the two together
+// still cap one account at 20 reports an hour.
+const ITEM_KINDS = ["plugin", "theme"] as const;
+reportRoutes.post("/reports/item", requireAuth, async (c) => {
+  const reporter = c.get("userId");
+  if (!(await checkRateLimit(`reports:${reporter}`, 20, 3600))) {
+    throw tooMany("too many reports per hour");
+  }
+  const body = await parseJsonBody<{ item_kind?: string; item_id?: string; reason?: string }>(c);
+  if (!body.item_kind || !(ITEM_KINDS as readonly string[]).includes(body.item_kind)) throw badRequest("unknown item kind");
+  if (typeof body.item_id !== "string" || body.item_id.trim() === "") throw badRequest("missing item id");
+  if (body.item_id.length > 200) throw badRequest("item id too long");
+  if (body.reason !== undefined && typeof body.reason !== "string") throw badRequest("reason must be text");
+  if (body.reason && body.reason.length > 500) throw badRequest("reason too long");
+  const id = randomToken(16);
+  await c.env.DB
+    .prepare(
+      `INSERT INTO item_reports (id, item_kind, item_id, reporter_user_id, reason, created_at)
+       VALUES (?, ?, ?, ?, ?, ?)`
+    )
+    .bind(id, body.item_kind, body.item_id, reporter, body.reason || null, Math.floor(Date.now() / 1000))
+    .run();
+  return c.json({ ok: true, id });
+});
+
+// GET /admin/item-reports — admin queue of unresolved item reports, oldest first.
+// WHY a sibling of /admin/reports, not merged into it: that queue's rows are shaped by the ratings join, and its
+// only consumer (the README's moderation steps) reads them that way.
+reportRoutes.get("/admin/item-reports", requireAuth, async (c) => {
+  await requireAdminAccount(c);
+  const { results } = await c.env.DB
+    .prepare("SELECT * FROM item_reports WHERE resolved_at IS NULL ORDER BY created_at ASC")
+    .all();
+  return c.json({ reports: results });
+});
+
+// POST /admin/item-reports/:id/resolve — body {resolution: 'dismissed' | 'removed'}. Taking an item down is its
+// own step (catalog/theme routes); this only clears the report from the queue with what was decided.
+reportRoutes.post("/admin/item-reports/:id/resolve", requireAuth, async (c) => {
+  await requireAdminAccount(c);
+  const body = await parseJsonBody<{ resolution?: string }>(c);
+  if (body.resolution !== "dismissed" && body.resolution !== "removed") throw badRequest("unknown resolution");
+  const res = await c.env.DB
+    .prepare("UPDATE item_reports SET resolved_at = ?, resolution = ? WHERE id = ? AND resolved_at IS NULL")
+    .bind(Math.floor(Date.now() / 1000), body.resolution, c.req.param("id"))
+    .run();
+  if (res.meta.changes === 0) throw notFound("report not found");
+  return c.json({ ok: true });
+});
+
 // DELETE /admin/ratings/:user_id/:plugin_id — admin hides a rating and resolves
 // any open reports against it in a single step
 reportRoutes.delete("/admin/ratings/:user_id/:plugin_id", requireAuth, async (c) => {
