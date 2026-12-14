@@ -85,8 +85,8 @@ const HISTORICAL_CI_VERSIONS = [
   "1.3.0-beta.86",
 ] as const;
 
-// Version names only test builds carry. Since 1.3.4 the app refuses to send from
-// them (rule 1); these remove what older builds sent (e.g. 1.3.0-dev, 1.3.3-test.1).
+// Version names only test builds carry. The app now refuses to send from them
+// (rule 1; -test since 2026-12-13); these remove what older builds sent (e.g. 1.3.0-dev, 1.3.3-test.1).
 const TEST_BUILD_PATTERNS = ["%-releasetest", "%-dev", "%-dev.%", "%-test.%"] as const;
 
 // The release walk-through installed the REAL release on GitHub's Windows and Mac
@@ -115,11 +115,16 @@ function cleanupRows(): string {
 }
 
 // RULE 3, applied everywhere, including "first seen" (new devices, retention).
-// WHY that is safe here although a VERSION filter is not (see /installs): these
-// rows came from machines that are not users, so removing them never moves a
-// real person's first day. The one exception is a computer that once ran a
-// -dev/-test build and later a release; its first day becomes its first release
-// day — accepted (only the owner and contributors ever ran those builds).
+// WHY one clause everywhere (Destin, 2026-12-13: one place per rule) although a
+// version filter can move a device's first day (see /installs). Where that can
+// touch a real person, and why it is accepted:
+// - the historical CI list includes published betas (1.3.0-beta.86) that real
+//   testers may have run; such a tester's first day moves to their next version.
+//   Those builds are from September 2026, so their check-ins leave the 90-day
+//   store within days of this change (2026-12-13).
+// - a computer that once ran a -dev/-test build (owner, contributors) has its first
+//   day moved to its first release day.
+// - a real user on the same version and system inside a runner window (minutes).
 export function cleanupClause(): string {
   return `AND NOT ${cleanupRows()}`;
 }

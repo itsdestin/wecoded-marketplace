@@ -123,7 +123,7 @@ adminAnalyticsRoutes.get("/admin/analytics/mau", requireAdminAuth, async (c) => 
 // WHY no version-based filter: a row filter on blob3 would redefine first-seen
 // as "first heartbeat outside that filter", so upgrades can count as installs.
 // Platform is safe to filter — the device hash is per-platform. The cleanup
-// list (rule 3) is applied, and is safe here: see cleanupClause().
+// list (rule 3) is applied here too; what that can move: see cleanupClause().
 //
 // AE SQL subquery support: subqueries in FROM work in production.
 adminAnalyticsRoutes.get("/admin/analytics/installs", requireAdminAuth, async (c) => {

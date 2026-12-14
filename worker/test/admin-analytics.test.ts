@@ -678,6 +678,52 @@ describe("analytics dashboard additions: systems, setup steps, exclusions, lapse
     const rows = await res.json() as any[];
     expect(rows.map((r) => [r.day, r.platform, r.active])).toEqual([["2026-10-29", "android", 2], ["2026-10-29", "desktop", 7]]);
   });
+
+  it("nightly totals count with your devices and the cleanup list left out", async () => {
+    const { saveDailyTotals } = await import("../src/admin/daily-totals");
+    mockCfSql([]);
+    await saveDailyTotals(env as any, new Date("2026-12-20T06:17:00Z"));
+    const sqls = (globalThis.fetch as any).mock.calls.map((c: any[]) => c[1].body as string);
+    expect(sqls).toHaveLength(2);
+    for (const sql of sqls) {
+      expect(sql).toContain(CLEANUP);
+      expect(sql).toContain("blob8 != 'team'");
+    }
+  });
+
+  it("re-saves an old day saved under older counting rules, and keeps one saved since", async () => {
+    const { saveDailyTotals, RULES_CHANGED } = await import("../src/admin/daily-totals");
+    await env.DB.prepare("DELETE FROM app_daily_totals").run();
+    const before = RULES_CHANGED - 86400, after = RULES_CHANGED + 86400;
+    const ins = "INSERT INTO app_daily_totals(day,platform,active,new_devices,saved_at) VALUES(?,?,?,?,?)";
+    await env.DB.batch([
+      env.DB.prepare(ins).bind("2026-11-03", "desktop", 5, 3, before), // old rules: recomputed
+      env.DB.prepare(ins).bind("2026-11-04", "desktop", 4, 1, before), // old rules, nothing left now: zeroed
+      env.DB.prepare(ins).bind("2026-11-05", "desktop", 9, 9, after),  // already under new rules: kept
+    ]);
+    mockCfSql([
+      { day: "2026-11-03", platform: "desktop", devices: 3 },
+      { day: "2026-11-05", platform: "desktop", devices: 1 },
+    ]);
+    await saveDailyTotals(env as any, new Date("2026-12-20T06:17:00Z"));
+    const rows = (await env.DB.prepare("SELECT day, active, new_devices FROM app_daily_totals ORDER BY day").all<any>()).results;
+    expect(rows.map((r: any) => [r.day, r.active, r.new_devices])).toEqual([
+      ["2026-11-03", 3, 3],
+      ["2026-11-04", 0, 0],
+      ["2026-11-05", 9, 9],
+    ]);
+  });
+
+  it("an empty answer from Analytics Engine never wipes saved history", async () => {
+    const { saveDailyTotals, RULES_CHANGED } = await import("../src/admin/daily-totals");
+    await env.DB.prepare("DELETE FROM app_daily_totals").run();
+    await env.DB.prepare("INSERT INTO app_daily_totals(day,platform,active,new_devices,saved_at) VALUES(?,?,?,?,?)")
+      .bind("2026-11-03", "desktop", 5, 3, RULES_CHANGED - 86400).run();
+    mockCfSql([]);
+    await saveDailyTotals(env as any, new Date("2026-12-20T06:17:00Z"));
+    const row = await env.DB.prepare("SELECT active FROM app_daily_totals WHERE day = '2026-11-03'").first<any>();
+    expect(row.active).toBe(5);
+  });
 });
 
 // The dashboard's "click a day" panel (Destin, 2026-11-08).
@@ -725,6 +771,8 @@ describe("GET /admin/analytics/day", () => {
     expect(steps.length).toBe(1);
     expect(steps[0]).toContain("count(DISTINCT blob2) AS devices");
     for (const sql of sqls) {
+      // Every part of the day — totals, new devices, setup steps — follows the counting rules.
+      expect(sql).toContain(CLEANUP);
       expect(sql).toContain("toDateTime('2026-11-05 00:00:00')");
       expect(sql).toContain("toDateTime('2026-11-06 00:00:00')");
       expect(sql).toContain("(timestamp - INTERVAL '420' MINUTE)");
