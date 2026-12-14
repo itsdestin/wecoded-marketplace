@@ -172,6 +172,12 @@ describe("cleanupClause (rule 3: old mistakes, always on)", () => {
     expect(clause).toContain("blob3 = '1.3.3' AND timestamp >= toDateTime('2026-11-03 03:44:00')");
   });
 
+  it("removes winget's validation install on Windows only", () => {
+    expect(cleanupClause()).toContain(
+      "(blob4 = 'desktop' AND blob5 IN ('win') AND blob3 = '1.3.5' AND timestamp >= toDateTime('2026-12-14 03:48:00') AND timestamp < toDateTime('2026-12-14 03:56:00'))"
+    );
+  });
+
   it("is one negated condition, and the counting form is its exact opposite", () => {
     const keep = cleanupClause();
     const drop = cleanupRowsClause();
