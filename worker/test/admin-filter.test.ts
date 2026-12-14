@@ -1,29 +1,31 @@
 import { describe, it, expect } from "vitest";
 import {
-  adminFilterClause,
+  cleanupClause,
+  cleanupRowsClause,
+  countedClause,
   cutoverClause,
-  hideTestClause,
-  historicalCiVersionClause,
   localTimestampExpr,
+  myDevicesClause,
+  myDevicesRows,
   platformClause,
   versionClause,
 } from "../src/lib/admin-filter";
 
-describe("adminFilterClause", () => {
+describe("myDevicesClause (rule 2: your devices)", () => {
   it("still leaves out team devices when KNOWN_DEV_DEVICES is unset", () => {
-    expect(adminFilterClause({ KNOWN_DEV_DEVICES: "" } as any, false)).toBe("AND blob8 != 'team'");
-    expect(adminFilterClause({ KNOWN_DEV_DEVICES: undefined } as any, false)).toBe("AND blob8 != 'team'");
+    expect(myDevicesClause({ KNOWN_DEV_DEVICES: "" } as any, false)).toBe("AND blob8 != 'team'");
+    expect(myDevicesClause({ KNOWN_DEV_DEVICES: undefined } as any, false)).toBe("AND blob8 != 'team'");
   });
 
-  it("returns empty string when include_admins=true", () => {
-    expect(adminFilterClause({ KNOWN_DEV_DEVICES: "a".repeat(64) } as any, true)).toBe("");
+  it("returns empty string when your devices are included", () => {
+    expect(myDevicesClause({ KNOWN_DEV_DEVICES: "a".repeat(64) } as any, true)).toBe("");
   });
 
   it("returns NOT IN clause for valid 64-hex hashes", () => {
     const env = {
       KNOWN_DEV_DEVICES: `${"a".repeat(64)},${"b".repeat(64)}`,
     } as any;
-    const clause = adminFilterClause(env, false);
+    const clause = myDevicesClause(env, false);
     expect(clause).toBe(`AND blob8 != 'team' AND blob2 NOT IN ('${"a".repeat(64)}','${"b".repeat(64)}')`);
   });
 
@@ -31,7 +33,7 @@ describe("adminFilterClause", () => {
     const env = {
       KNOWN_DEV_DEVICES: `${"a".repeat(64)}'); DROP TABLE--`,
     } as any;
-    const clause = adminFilterClause(env, false);
+    const clause = myDevicesClause(env, false);
     // The injection attempt is reduced to hex chars only; the dropped string
     // becomes a < 64-char hash and is rejected by the length filter.
     expect(clause).toBe(`AND blob8 != 'team' AND blob2 NOT IN ('${"a".repeat(64)}')`);
@@ -41,7 +43,7 @@ describe("adminFilterClause", () => {
     const env = {
       KNOWN_DEV_DEVICES: `short,${"a".repeat(64)},${"b".repeat(63)}`,
     } as any;
-    const clause = adminFilterClause(env, false);
+    const clause = myDevicesClause(env, false);
     expect(clause).toBe(`AND blob8 != 'team' AND blob2 NOT IN ('${"a".repeat(64)}')`);
   });
 });
@@ -143,36 +145,55 @@ describe("versionClause", () => {
   });
 });
 
-describe("historicalCiVersionClause", () => {
-  it("excludes exactly the user-approved historical versions", () => {
-    expect(historicalCiVersionClause()).toBe(
-      "AND blob3 NOT IN ('1.2.4-releasetest','1.3.0-beta','1.3.0-beta.71','1.3.0-beta.73','1.3.0-beta.74','1.3.0-beta.77','1.3.0-beta.78','1.3.0-beta.79','1.3.0-beta.81','1.3.0-beta.84','1.3.0-beta.85','1.3.0-beta.86')"
+describe("cleanupClause (rule 3: old mistakes, always on)", () => {
+  it("removes exactly the user-approved historical CI versions", () => {
+    expect(cleanupClause()).toContain(
+      "blob3 IN ('1.2.4-releasetest','1.3.0-beta','1.3.0-beta.71','1.3.0-beta.73','1.3.0-beta.74','1.3.0-beta.77','1.3.0-beta.78','1.3.0-beta.79','1.3.0-beta.81','1.3.0-beta.84','1.3.0-beta.85','1.3.0-beta.86')"
     );
   });
 
   it("preserves the published prereleases that were not selected for removal", () => {
-    const clause = historicalCiVersionClause();
-    for (const version of [
-      "1.3.0-beta.72",
-      "1.3.0-beta.75",
-      "1.3.0-beta.76",
-      "1.3.0-beta.80",
-      "1.3.1-beta.87",
-    ]) {
+    const clause = cleanupClause();
+    for (const version of ["1.3.0-beta.72", "1.3.0-beta.75", "1.3.0-beta.76", "1.3.0-beta.80", "1.3.1-beta.87"]) {
       expect(clause).not.toContain(`'${version}'`);
     }
   });
-});
 
-describe("hideTestClause", () => {
-  it("excludes -releasetest and -dev builds when exactly '1'", () => {
-    expect(hideTestClause("1"))
-      .toBe("AND blob3 NOT LIKE '%-releasetest' AND blob3 NOT LIKE '%-dev'");
+  it("removes every test-build version name, including dotted -dev and -test builds", () => {
+    const clause = cleanupClause();
+    for (const p of ["%-releasetest", "%-dev", "%-dev.%", "%-test", "%-test.%"]) expect(clause).toContain(`blob3 LIKE '${p}'`);
   });
 
-  it("is empty for anything else", () => {
-    for (const other of [undefined, "", "0", "true", "yes", " 1", "1'; DROP"]) {
-      expect(hideTestClause(other)).toBe("");
-    }
+  it("removes the release walk-through's GitHub machines by version, system and minutes", () => {
+    const clause = cleanupClause();
+    expect(clause).toContain(
+      "(blob4 = 'desktop' AND blob5 IN ('win','mac') AND blob3 = '1.3.4' AND timestamp >= toDateTime('2026-12-13 10:55:00') AND timestamp < toDateTime('2026-12-13 10:59:00'))"
+    );
+    expect(clause).toContain("blob3 = '1.3.3' AND timestamp >= toDateTime('2026-11-03 03:44:00')");
+  });
+
+  it("is one negated condition, and the counting form is its exact opposite", () => {
+    const keep = cleanupClause();
+    const drop = cleanupRowsClause();
+    expect(keep.startsWith("AND NOT (")).toBe(true);
+    expect(drop).toBe(keep.replace("AND NOT (", "AND ("));
+  });
+});
+
+describe("countedClause (rules 2 + 3)", () => {
+  it("applies your devices and the cleanup list by default", () => {
+    const env = { KNOWN_DEV_DEVICES: "a".repeat(64) } as any;
+    expect(countedClause(env, false)).toBe(`${myDevicesClause(env, false)} ${cleanupClause()}`);
+  });
+
+  it("keeps the cleanup list when your devices are included", () => {
+    expect(countedClause({ KNOWN_DEV_DEVICES: "a".repeat(64) } as any, true)).toBe(cleanupClause());
+  });
+});
+
+describe("myDevicesRows", () => {
+  it("matches team devices, and listed devices when the list has any", () => {
+    expect(myDevicesRows({ KNOWN_DEV_DEVICES: "" } as any)).toBe("blob8 = 'team'");
+    expect(myDevicesRows({ KNOWN_DEV_DEVICES: "b".repeat(64) } as any)).toBe(`(blob8 = 'team' OR blob2 IN ('${"b".repeat(64)}'))`);
   });
 });
