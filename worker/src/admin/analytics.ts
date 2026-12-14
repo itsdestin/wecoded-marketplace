@@ -26,13 +26,12 @@ import type { HonoEnv } from "../types";
 import { requireAdminAuth } from "../auth/admin-middleware";
 import { runAnalyticsQuery } from "../lib/analytics-query";
 import {
-  adminFilterClause,
+  cleanupRowsClause,
+  countedClause,
   cutoverClause,
-  hideTestClause,
-  historicalCiVersionClause,
-  knownDevInClause,
   localTimestampExpr,
-  oneDayDevicesClause,
+  myDevicesClause,
+  myDevicesRows,
   OS_EXPR,
   PLATFORM_EXPR,
   platformClause,
@@ -59,39 +58,27 @@ function includeAdmins(query: string | undefined): boolean {
   return query === "1";
 }
 
-// The device filter every per-device chart uses: leaves out team/listed devices
-// (unless include_admins=1) and, with hide_one_day=1, devices seen on only one day.
-// WHY not on /countries or /regions: geography ignores every filter (see top).
-async function deviceFilter(c: Context<HonoEnv>): Promise<string> {
-  const admins = adminFilterClause(c.env, includeAdmins(c.req.query("include_admins")));
-  const oneDay = await oneDayDevicesClause(c.env, c.req.query("hide_one_day"), (sql) =>
-    runAnalyticsQuery<{ device: string }>(c.env, sql)
-  );
-  return `${admins} ${oneDay}`.trim();
+// What every device count leaves out: your devices (unless include_admins=1)
+// and the cleanup list. The three rules: lib/admin-filter.ts.
+function deviceFilter(c: Context<HonoEnv>): string {
+  return countedClause(c.env, includeAdmins(c.req.query("include_admins")));
 }
 
 export const adminAnalyticsRoutes = new Hono<HonoEnv>();
-
-// WHY this is unconditional on row-count metrics: these exact versions are
-// historical CI smoke-test traffic, not a user-selectable test-build category.
-// Installs/retention deliberately omit it because version row filters redefine
-// first_seen/last_seen and would turn a later real launch into a new install.
-const historicalCi = historicalCiVersionClause();
 
 // Days back that "new device" can be trusted (see /installs).
 export const NEW_DEVICE_HORIZON = 83;
 
 // GET /admin/analytics/dau?days=30 — devices active per LOCAL day.
-// Params: tz_offset, platform, version, hide_test.
+// Params: tz_offset, platform, version.
 adminAnalyticsRoutes.get("/admin/analytics/dau", requireAdminAuth, async (c) => {
   await requireAdminAccount(c);
   const days = clampDays(c.req.query("days"), 30);
   const local = localTimestampExpr(c.req.query("tz_offset"));
   const cutover = cutoverClause(c.env);
-  const filter = await deviceFilter(c);
+  const filter = deviceFilter(c);
   const platform = platformClause(c.req.query("platform"));
   const version = versionClause(c.req.query("version"));
-  const hideTest = hideTestClause(c.req.query("hide_test"));
   // WHY N+1 days only with tz_offset: buckets are then LOCAL days but the window
   // is measured back from UTC NOW(), so one extra day keeps the oldest local day
   // fully covered (the client trims to N). Without an offset the window stays
@@ -102,14 +89,14 @@ adminAnalyticsRoutes.get("/admin/analytics/dau", requireAdminAuth, async (c) => 
     c.env,
     `SELECT toDate(${local}) AS day, count(DISTINCT blob2) AS devices
      FROM youcoded_app_events
-     WHERE blob1 = 'heartbeat' ${cutover} ${historicalCi} AND timestamp > NOW() - INTERVAL '${windowDays}' DAY ${filter} ${platform} ${version} ${hideTest}
+     WHERE blob1 = 'heartbeat' ${cutover} AND timestamp > NOW() - INTERVAL '${windowDays}' DAY ${filter} ${platform} ${version}
      GROUP BY day ORDER BY day`
   );
   return c.json(rows);
 });
 
 // GET /admin/analytics/mau?days=N — distinct devices over the last N days (default 30).
-// Params: platform, version, hide_test.
+// Params: platform, version.
 // WHY `days` (Destin, 2026-11-09): the Analytics page's 7/30/90-day range now drives
 // every card, so "active devices" must follow it too. The answer echoes `days` so the
 // page can tell this server (ranged mau/countries/regions) from an older one that
@@ -117,26 +104,26 @@ adminAnalyticsRoutes.get("/admin/analytics/dau", requireAdminAuth, async (c) => 
 adminAnalyticsRoutes.get("/admin/analytics/mau", requireAdminAuth, async (c) => {
   await requireAdminAccount(c);
   const cutover = cutoverClause(c.env);
-  const filter = await deviceFilter(c);
+  const filter = deviceFilter(c);
   const platform = platformClause(c.req.query("platform"));
   const version = versionClause(c.req.query("version"));
-  const hideTest = hideTestClause(c.req.query("hide_test"));
   const days = clampDays(c.req.query("days"), 30);
   const rows = await runAnalyticsQuery<{ devices: number }>(
     c.env,
     `SELECT count(DISTINCT blob2) AS devices
      FROM youcoded_app_events
-     WHERE blob1 = 'heartbeat' ${cutover} ${historicalCi} AND timestamp > NOW() - INTERVAL '${days}' DAY ${filter} ${platform} ${version} ${hideTest}`
+     WHERE blob1 = 'heartbeat' ${cutover} AND timestamp > NOW() - INTERVAL '${days}' DAY ${filter} ${platform} ${version}`
   );
   return c.json({ mau: rows[0]?.devices ?? 0, days });
 });
 
 // GET /admin/analytics/installs?days=N — derived from first-seen device per LOCAL day.
-// Params: tz_offset, platform. `version` and `hide_test` are both ignored.
+// Params: tz_offset, platform. `version` is ignored.
 //
 // WHY no version-based filter: a row filter on blob3 would redefine first-seen
 // as "first heartbeat outside that filter", so upgrades can count as installs.
-// Platform is safe to filter — the device hash is per-platform.
+// Platform is safe to filter — the device hash is per-platform. The cleanup
+// list (rule 3) is applied, and is safe here: see cleanupClause().
 //
 // AE SQL subquery support: subqueries in FROM work in production.
 adminAnalyticsRoutes.get("/admin/analytics/installs", requireAdminAuth, async (c) => {
@@ -147,7 +134,7 @@ adminAnalyticsRoutes.get("/admin/analytics/installs", requireAdminAuth, async (c
   const days = Math.min(clampDays(c.req.query("days"), 90), NEW_DEVICE_HORIZON);
   const local = localTimestampExpr(c.req.query("tz_offset"));
   const cutover = cutoverClause(c.env);
-  const filter = await deviceFilter(c);
+  const filter = deviceFilter(c);
   const platform = platformClause(c.req.query("platform"));
   const rows = await runAnalyticsQuery<{ day: string; installs: number }>(
     c.env,
@@ -165,43 +152,41 @@ adminAnalyticsRoutes.get("/admin/analytics/installs", requireAdminAuth, async (c
 });
 
 // GET /admin/analytics/versions?days=1 — devices by version over a rolling
-// window (default 1 day = the original rolling 24h). Params: platform, hide_test.
+// window (default 1 day = the original rolling 24h). Params: platform.
 adminAnalyticsRoutes.get("/admin/analytics/versions", requireAdminAuth, async (c) => {
   await requireAdminAccount(c);
   const days = clampDays(c.req.query("days"), 1);
   const cutover = cutoverClause(c.env);
-  const filter = await deviceFilter(c);
+  const filter = deviceFilter(c);
   const platform = platformClause(c.req.query("platform"));
-  const hideTest = hideTestClause(c.req.query("hide_test"));
   const rows = await runAnalyticsQuery<{ version: string; devices: number }>(
     c.env,
     `SELECT blob3 AS version, count(DISTINCT blob2) AS devices
      FROM youcoded_app_events
-     WHERE blob1 = 'heartbeat' ${cutover} ${historicalCi} AND timestamp > NOW() - INTERVAL '${days}' DAY ${filter} ${platform} ${hideTest}
+     WHERE blob1 = 'heartbeat' ${cutover} AND timestamp > NOW() - INTERVAL '${days}' DAY ${filter} ${platform}
      GROUP BY version ORDER BY devices DESC`
   );
   return c.json(rows);
 });
 
-// GET /admin/analytics/platforms — rolling 30-day split. Params: version, hide_test.
+// GET /admin/analytics/platforms — rolling 30-day split. Params: version.
 adminAnalyticsRoutes.get("/admin/analytics/platforms", requireAdminAuth, async (c) => {
   await requireAdminAccount(c);
   const cutover = cutoverClause(c.env);
-  const filter = await deviceFilter(c);
+  const filter = deviceFilter(c);
   const version = versionClause(c.req.query("version"));
-  const hideTest = hideTestClause(c.req.query("hide_test"));
   const rows = await runAnalyticsQuery<{ platform: string; devices: number }>(
     c.env,
     `SELECT ${PLATFORM_EXPR} AS platform, count(DISTINCT blob2) AS devices
      FROM youcoded_app_events
-     WHERE blob1 = 'heartbeat' ${cutover} ${historicalCi} AND timestamp > NOW() - INTERVAL '30' DAY ${filter} ${version} ${hideTest}
+     WHERE blob1 = 'heartbeat' ${cutover} AND timestamp > NOW() - INTERVAL '30' DAY ${filter} ${version}
      GROUP BY platform ORDER BY devices DESC`
   );
   return c.json(rows);
 });
 
 // GET /admin/analytics/countries?days=N — top 20 over the last N days (default 30).
-// Deliberately ignores platform/version/hide_test/tz_offset: geography is never
+// Deliberately ignores platform/version/tz_offset: geography is never
 // cross-tabulated with other dimensions (fingerprint risk at low cell counts).
 // WHY `days` is allowed (Destin, 2026-11-09): the page's range drives every card. A
 // shorter span is only a time window, not another dimension, and reveals less than
@@ -209,13 +194,13 @@ adminAnalyticsRoutes.get("/admin/analytics/platforms", requireAdminAuth, async (
 adminAnalyticsRoutes.get("/admin/analytics/countries", requireAdminAuth, async (c) => {
   await requireAdminAccount(c);
   const cutover = cutoverClause(c.env);
-  const filter = adminFilterClause(c.env, includeAdmins(c.req.query("include_admins")));
+  const filter = deviceFilter(c);
   const days = clampDays(c.req.query("days"), 30);
   const rows = await runAnalyticsQuery<{ country: string; devices: number }>(
     c.env,
     `SELECT blob6 AS country, count(DISTINCT blob2) AS devices
      FROM youcoded_app_events
-     WHERE blob1 = 'heartbeat' ${cutover} ${historicalCi} AND timestamp > NOW() - INTERVAL '${days}' DAY ${filter}
+     WHERE blob1 = 'heartbeat' ${cutover} AND timestamp > NOW() - INTERVAL '${days}' DAY ${filter}
      GROUP BY country ORDER BY devices DESC LIMIT 20`
   );
   return c.json(rows);
@@ -226,35 +211,34 @@ adminAnalyticsRoutes.get("/admin/analytics/countries", requireAdminAuth, async (
 adminAnalyticsRoutes.get("/admin/analytics/regions", requireAdminAuth, async (c) => {
   await requireAdminAccount(c);
   const cutover = cutoverClause(c.env);
-  const filter = adminFilterClause(c.env, includeAdmins(c.req.query("include_admins")));
+  const filter = deviceFilter(c);
   const days = clampDays(c.req.query("days"), 30);
   const rows = await runAnalyticsQuery<{ region: string; devices: number }>(
     c.env,
     `SELECT blob7 AS region, count(DISTINCT blob2) AS devices
      FROM youcoded_app_events
-     WHERE blob1 = 'heartbeat' ${cutover} ${historicalCi} AND timestamp > NOW() - INTERVAL '${days}' DAY ${filter}
+     WHERE blob1 = 'heartbeat' ${cutover} AND timestamp > NOW() - INTERVAL '${days}' DAY ${filter}
      GROUP BY region ORDER BY devices DESC LIMIT 20`
   );
   return c.json(rows);
 });
 
 // GET /admin/analytics/active-by-version?days=30 — devices per LOCAL day per
-// version (for a stacked adoption chart). Params: tz_offset, platform, hide_test.
+// version (for a stacked adoption chart). Params: tz_offset, platform.
 // Window is N+1 days only with tz_offset, for the same reason as /dau.
 adminAnalyticsRoutes.get("/admin/analytics/active-by-version", requireAdminAuth, async (c) => {
   await requireAdminAccount(c);
   const days = clampDays(c.req.query("days"), 30);
   const local = localTimestampExpr(c.req.query("tz_offset"));
   const cutover = cutoverClause(c.env);
-  const filter = await deviceFilter(c);
+  const filter = deviceFilter(c);
   const platform = platformClause(c.req.query("platform"));
-  const hideTest = hideTestClause(c.req.query("hide_test"));
   const windowDays = local === "timestamp" ? days : days + 1;
   const rows = await runAnalyticsQuery<{ day: string; version: string; devices: number }>(
     c.env,
     `SELECT toDate(${local}) AS day, blob3 AS version, count(DISTINCT blob2) AS devices
      FROM youcoded_app_events
-     WHERE blob1 = 'heartbeat' ${cutover} ${historicalCi} AND timestamp > NOW() - INTERVAL '${windowDays}' DAY ${filter} ${platform} ${hideTest}
+     WHERE blob1 = 'heartbeat' ${cutover} AND timestamp > NOW() - INTERVAL '${windowDays}' DAY ${filter} ${platform}
      GROUP BY day, version ORDER BY day`
   );
   return c.json(rows);
@@ -271,7 +255,7 @@ export function dayBounds(raw: string | undefined): { start: string; next: strin
 
 // GET /admin/analytics/day?date=YYYY-MM-DD — everything about ONE local day,
 // for the dashboard's "click a day" panel. Params: tz_offset, platform,
-// version, hide_test, hide_one_day, include_admins.
+// version, include_admins.
 // Returns { date, active, newDevices, newBySystem, milestones, versions, systems,
 // countries, regions, breakdown } where breakdown = [{version, os, country, region, devices}].
 // WHY newBySystem + milestones (Destin, 2026-11-09: "expanded detail metrics are vital"):
@@ -279,7 +263,7 @@ export function dayBounds(raw: string | undefined): { start: string; next: strin
 // clicks per platform, and shows which setup steps were reached that day.
 // WHY separate totals instead of summing `breakdown`: a device that updated
 // or travelled mid-day sits in two breakdown rows; each total counts it once.
-// WHY newDevices ignores version/hide_test: same as /installs (a version row
+// WHY newDevices ignores version: same as /installs (a version row
 // filter would redefine "first seen").
 adminAnalyticsRoutes.get("/admin/analytics/day", requireAdminAuth, async (c) => {
   await requireAdminAccount(c);
@@ -287,12 +271,11 @@ adminAnalyticsRoutes.get("/admin/analytics/day", requireAdminAuth, async (c) => 
   if (!bounds) return c.json({ error: "date must be YYYY-MM-DD" }, 400);
   const local = localTimestampExpr(c.req.query("tz_offset"));
   const cutover = cutoverClause(c.env);
-  const filter = await deviceFilter(c);
+  const filter = deviceFilter(c);
   const platform = platformClause(c.req.query("platform"));
   const version = versionClause(c.req.query("version"));
-  const hideTest = hideTestClause(c.req.query("hide_test"));
   const inDay = `${local} >= toDateTime('${bounds.start} 00:00:00') AND ${local} < toDateTime('${bounds.next} 00:00:00')`;
-  const where = `WHERE blob1 = 'heartbeat' ${cutover} ${historicalCi} AND ${inDay} ${filter} ${platform} ${version} ${hideTest}`;
+  const where = `WHERE blob1 = 'heartbeat' ${cutover} AND ${inDay} ${filter} ${platform} ${version}`;
   const q = <T>(sql: string) => runAnalyticsQuery<T>(c.env, sql);
   const [total, versions, systems, countries, regions, breakdown, fresh, newBySystem, milestones] = await Promise.all([
     q<{ devices: number }>(`SELECT count(DISTINCT blob2) AS devices FROM youcoded_app_events ${where}`),
@@ -349,7 +332,7 @@ adminAnalyticsRoutes.get("/admin/analytics/day", requireAdminAuth, async (c) => 
 
 // GET /admin/analytics/weekly?weeks=12 — distinct devices per LOCAL week
 // (weeks start SUNDAY: Analytics Engine's toStartOfWeek returns Sundays, measured
-// live 2026-09-13, although its docs say Monday). Params: tz_offset, platform, version, hide_test.
+// live 2026-09-13, although its docs say Monday). Params: tz_offset, platform, version.
 // WHY W*7+7 capped at 90: the extra week lets the oldest requested week be
 // complete even though the current week is still in progress; 90 days is the
 // AE retention ceiling, so asking for more would only return nothing extra.
@@ -359,15 +342,14 @@ adminAnalyticsRoutes.get("/admin/analytics/weekly", requireAdminAuth, async (c) 
   const windowDays = Math.min(90, weeks * 7 + 7);
   const local = localTimestampExpr(c.req.query("tz_offset"));
   const cutover = cutoverClause(c.env);
-  const filter = await deviceFilter(c);
+  const filter = deviceFilter(c);
   const platform = platformClause(c.req.query("platform"));
   const version = versionClause(c.req.query("version"));
-  const hideTest = hideTestClause(c.req.query("hide_test"));
   const rows = await runAnalyticsQuery<{ week: string; devices: number }>(
     c.env,
     `SELECT toStartOfWeek(${local}) AS week, count(DISTINCT blob2) AS devices
      FROM youcoded_app_events
-     WHERE blob1 = 'heartbeat' ${cutover} ${historicalCi} AND timestamp > NOW() - INTERVAL '${windowDays}' DAY ${filter} ${platform} ${version} ${hideTest}
+     WHERE blob1 = 'heartbeat' ${cutover} AND timestamp > NOW() - INTERVAL '${windowDays}' DAY ${filter} ${platform} ${version}
      GROUP BY week ORDER BY week`
   );
   return c.json(rows);
@@ -382,7 +364,7 @@ adminAnalyticsRoutes.get("/admin/analytics/weekly", requireAdminAuth, async (c) 
 //   i.e. unbounded retention, not "active exactly on day N". AE lacks
 //   dateDiff/CASE, so it's toUnixTimestamp arithmetic inside countIf.
 // - blob2 never leaves the subquery; the outer SELECT only counts devices.
-// - No version/hide_test: row filters on blob3 would redefine first-seen
+// - No version filter: row filters on blob3 would redefine first-seen
 //   (see /installs).
 // - Caveats for readers: devices whose history predates the 90-day AE
 //   retention can look new in the oldest cohorts, and young cohorts haven't
@@ -392,7 +374,7 @@ adminAnalyticsRoutes.get("/admin/analytics/retention", requireAdminAuth, async (
   const weeks = clampWeeks(c.req.query("weeks"), 8);
   const local = localTimestampExpr(c.req.query("tz_offset"));
   const cutover = cutoverClause(c.env);
-  const filter = await deviceFilter(c);
+  const filter = deviceFilter(c);
   const platform = platformClause(c.req.query("platform"));
   const sinceInstallDay = "toUnixTimestamp(last_seen) - toUnixTimestamp(toStartOfDay(first_seen))";
   const rows = await runAnalyticsQuery<{
@@ -422,19 +404,18 @@ adminAnalyticsRoutes.get("/admin/analytics/retention", requireAdminAuth, async (
 });
 
 // GET /admin/analytics/os — rolling 30-day split by Windows / Mac / Linux /
-// Android, the website's four download buttons (deck X-2). Params: version, hide_test.
+// Android, the website's four download buttons (deck X-2). Params: version.
 adminAnalyticsRoutes.get("/admin/analytics/os", requireAdminAuth, async (c) => {
   await requireAdminAccount(c);
   const days = clampDays(c.req.query("days"), 30);
   const cutover = cutoverClause(c.env);
-  const filter = await deviceFilter(c);
+  const filter = deviceFilter(c);
   const version = versionClause(c.req.query("version"));
-  const hideTest = hideTestClause(c.req.query("hide_test"));
   const rows = await runAnalyticsQuery<{ os: string; devices: number }>(
     c.env,
     `SELECT ${OS_EXPR} AS os, count(DISTINCT blob2) AS devices
      FROM youcoded_app_events
-     WHERE blob1 = 'heartbeat' ${cutover} ${historicalCi} AND timestamp > NOW() - INTERVAL '${days}' DAY ${filter} ${version} ${hideTest}
+     WHERE blob1 = 'heartbeat' ${cutover} AND timestamp > NOW() - INTERVAL '${days}' DAY ${filter} ${version}
      GROUP BY os ORDER BY devices DESC`
   );
   return c.json(rows);
@@ -446,7 +427,7 @@ adminAnalyticsRoutes.get("/admin/analytics/new-by-os", requireAdminAuth, async (
   await requireAdminAccount(c);
   const days = Math.min(clampDays(c.req.query("days"), 30), NEW_DEVICE_HORIZON);
   const cutover = cutoverClause(c.env);
-  const filter = await deviceFilter(c);
+  const filter = deviceFilter(c);
   const rows = await runAnalyticsQuery<{ os: string; devices: number }>(
     c.env,
     `SELECT os, count() AS devices
@@ -467,7 +448,7 @@ adminAnalyticsRoutes.get("/admin/analytics/new-by-os", requireAdminAuth, async (
 adminAnalyticsRoutes.get("/admin/analytics/milestones", requireAdminAuth, async (c) => {
   await requireAdminAccount(c);
   const days = clampDays(c.req.query("days"), 90);
-  const filter = await deviceFilter(c);
+  const filter = deviceFilter(c);
   const platform = platformClause(c.req.query("platform"));
   // weekly=1 adds a week column (Sunday starts, like /weekly) for the Overview's journey table.
   const weekly = c.req.query("weekly") === "1";
@@ -499,26 +480,28 @@ adminAnalyticsRoutes.get("/admin/analytics/opt-outs", requireAdminAuth, async (c
   return c.json({ optOuts: Number(rows[0]?.optOuts ?? 0) });
 });
 
-// GET /admin/analytics/excluded — how much the default view leaves out over the
-// last 30 days, so the owner can see exclusion working (deck D-5). Counts only.
+// GET /admin/analytics/excluded?days=N — how much the default view leaves out
+// (deck D-5), one number per server rule: `myDevices` (rule 2: your devices) and
+// `cleanedUp` (rule 3: devices with check-ins on the cleanup list). Counts only.
+// Default 30 days; the page passes its range.
 adminAnalyticsRoutes.get("/admin/analytics/excluded", requireAdminAuth, async (c) => {
   await requireAdminAccount(c);
   const cutover = cutoverClause(c.env);
-  const listed = knownDevInClause(c.env);
+  const days = clampDays(c.req.query("days"), 30);
   const count = async (where: string) => {
     const rows = await runAnalyticsQuery<{ devices: number }>(
       c.env,
       `SELECT count(DISTINCT blob2) AS devices FROM youcoded_app_events
-       WHERE blob1 = 'heartbeat' ${cutover} AND timestamp > NOW() - INTERVAL '30' DAY ${where}`
+       WHERE blob1 = 'heartbeat' ${cutover} AND timestamp > NOW() - INTERVAL '${days}' DAY ${where}`
     );
     return Number(rows[0]?.devices ?? 0);
   };
-  const [teamDevices, listedDevices, testBuildDevices] = await Promise.all([
-    count("AND blob8 = 'team'"),
-    listed ? count(listed) : Promise.resolve(0),
-    count("AND (blob3 LIKE '%-releasetest' OR blob3 LIKE '%-dev')"),
+  const [myDevices, cleanedUp] = await Promise.all([
+    count(`AND ${myDevicesRows(c.env)}`),
+    // Your own devices are counted once, under myDevices, never again here.
+    count(`${cleanupRowsClause()} ${myDevicesClause(c.env, false)}`),
   ]);
-  return c.json({ teamDevices, listedDevices, testBuildDevices });
+  return c.json({ myDevices, cleanedUp, days });
 });
 
 // GET /admin/analytics/lapsed — devices that stopped coming back (deck U-3):
@@ -527,11 +510,11 @@ adminAnalyticsRoutes.get("/admin/analytics/excluded", requireAdminAuth, async (c
 adminAnalyticsRoutes.get("/admin/analytics/lapsed", requireAdminAuth, async (c) => {
   await requireAdminAccount(c);
   const cutover = cutoverClause(c.env);
-  const filter = await deviceFilter(c);
+  const filter = deviceFilter(c);
   const platform = platformClause(c.req.query("platform"));
   const perDevice = `SELECT blob2, MAX(timestamp) AS last_seen
        FROM youcoded_app_events
-       WHERE blob1 = 'heartbeat' ${cutover} ${historicalCi} ${filter} ${platform}
+       WHERE blob1 = 'heartbeat' ${cutover} ${filter} ${platform}
        GROUP BY blob2`;
   const [totals, byWeek] = await Promise.all([
     runAnalyticsQuery<{ stopped: number; seen: number }>(

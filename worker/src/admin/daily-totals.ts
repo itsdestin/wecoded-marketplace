@@ -8,7 +8,7 @@
 // trustworthy well inside the 90-day window (see NEW_DEVICE_HORIZON).
 import type { Env } from "../types";
 import { runAnalyticsQuery } from "../lib/analytics-query";
-import { adminFilterClause, cutoverClause, hideTestClause, historicalCiVersionClause, PLATFORM_EXPR } from "../lib/admin-filter";
+import { countedClause, cutoverClause, PLATFORM_EXPR } from "../lib/admin-filter";
 
 const BACKFILL_DAYS = 60;
 const REFRESH_DAYS = 7;
@@ -17,19 +17,16 @@ export async function saveDailyTotals(env: Env, now: Date = new Date()): Promise
   const today = now.toISOString().slice(0, 10);
   const oldest = new Date(now.getTime() - BACKFILL_DAYS * 86400000).toISOString().slice(0, 10);
   const refreshFrom = new Date(now.getTime() - REFRESH_DAYS * 86400000).toISOString().slice(0, 10);
-  // Exclusions: team/listed devices everywhere. Active days also leave out test
-  // builds and the historical CI versions; NEW devices cannot (a version filter
-  // would move a device's first-seen day — see /installs), so a device whose very
-  // first check-in was a test build is still counted new. Official-build gating in
-  // the app (2026-10-31) stops new test builds from checking in at all.
-  const filter = `${cutoverClause(env)} ${adminFilterClause(env, false)}`;
+  // The same rules as the dashboard's default view: your devices and the cleanup
+  // list left out (lib/admin-filter.ts, "three rules").
+  const filter = `${cutoverClause(env)} ${countedClause(env, false)}`;
   const [active, fresh] = await Promise.all([
     runAnalyticsQuery<{ day: string; platform: string; devices: number }>(
       env,
       `SELECT toDate(timestamp) AS day, ${PLATFORM_EXPR} AS platform, count(DISTINCT blob2) AS devices
        FROM youcoded_app_events
        WHERE blob1 = 'heartbeat' AND timestamp > NOW() - INTERVAL '${BACKFILL_DAYS + 1}' DAY
-         ${filter} ${historicalCiVersionClause()} ${hideTestClause("1")}
+         ${filter}
        GROUP BY day, platform`
     ),
     runAnalyticsQuery<{ day: string; platform: string; devices: number }>(
