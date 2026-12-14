@@ -89,18 +89,23 @@ const HISTORICAL_CI_VERSIONS = [
 // (rule 1; -test since 2026-12-13); these remove what older builds sent (e.g. 1.3.0-dev, 1.3.3-test.1).
 const TEST_BUILD_PATTERNS = ["%-releasetest", "%-dev", "%-dev.%", "%-test", "%-test.%"] as const;
 
-// The release walk-through installed the REAL release on GitHub's Windows and Mac
-// machines before rule 1 knew about CI machines, and each counted as a new user.
-// Times are UTC, from the run logs, a few minutes wide. WHY a time window and not
+// Automated machines that installed the REAL release and counted as new users: the
+// release walk-through on GitHub's Windows and Mac machines (before rule 1 knew about
+// CI machines), and Microsoft's winget validation, which installs each submitted
+// version on a fresh Windows machine. Times are UTC, a few minutes wide, from the run
+// logs or the winget pull request's validation run. WHY a time window and not
 // the device: a runner's device id cannot be recovered afterwards. A runner is a
 // fresh machine, so dropping its rows removes it entirely; a real user on the same
 // version and system inside the same few minutes would drop too (accepted).
 // Adding a run is one line.
-interface RunnerWindow { from: string; to: string; version: string; why: string }
+interface RunnerWindow { from: string; to: string; version: string; systems: readonly ("win" | "mac")[]; why: string }
 const RUNNER_WINDOWS: readonly RunnerWindow[] = [
-  { from: "2026-11-03 03:44:00", to: "2026-11-03 03:50:00", version: "1.3.3", why: "release walk-through run 41573958801" },
-  { from: "2026-12-13 10:55:00", to: "2026-12-13 10:59:00", version: "1.3.4", why: "release walk-through run 49100838845" },
-  { from: "2026-12-13 11:56:00", to: "2026-12-13 12:05:00", version: "1.3.4", why: "release walk-through runs 49106506219, 49106847911" },
+  { from: "2026-11-03 03:44:00", to: "2026-11-03 03:50:00", version: "1.3.3", systems: ["win", "mac"], why: "release walk-through run 41573958801" },
+  { from: "2026-12-13 10:55:00", to: "2026-12-13 10:59:00", version: "1.3.4", systems: ["win", "mac"], why: "release walk-through run 49100838845" },
+  { from: "2026-12-13 11:56:00", to: "2026-12-13 12:05:00", version: "1.3.4", systems: ["win", "mac"], why: "release walk-through runs 49106506219, 49106847911" },
+  // Validation ran 03:41–04:46; the one new 1.3.5 device checked in once, 03:50–03:53,
+  // with no website download click that day (Destin, 2026-12-14: "clean it up").
+  { from: "2026-12-14 03:48:00", to: "2026-12-14 03:56:00", version: "1.3.5", systems: ["win"], why: "winget validation of microsoft/winget-pkgs#505873" },
 ];
 
 // One row is a cleanup row when any part of the list matches it.
@@ -109,7 +114,7 @@ function cleanupRows(): string {
   const ci = `blob3 IN (${HISTORICAL_CI_VERSIONS.map((v) => `'${v}'`).join(",")})`;
   const testBuilds = TEST_BUILD_PATTERNS.map((p) => `blob3 LIKE '${p}'`).join(" OR ");
   const runners = RUNNER_WINDOWS.map((w) =>
-    `(blob4 = 'desktop' AND blob5 IN ('win','mac') AND blob3 = '${w.version}' AND timestamp >= toDateTime('${w.from}') AND timestamp < toDateTime('${w.to}'))`
+    `(blob4 = 'desktop' AND blob5 IN (${w.systems.map((o) => `'${o}'`).join(",")}) AND blob3 = '${w.version}' AND timestamp >= toDateTime('${w.from}') AND timestamp < toDateTime('${w.to}'))`
   ).join(" OR ");
   return `(${ci} OR ${testBuilds} OR ${runners})`;
 }
