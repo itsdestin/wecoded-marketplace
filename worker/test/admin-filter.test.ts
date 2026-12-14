@@ -161,7 +161,7 @@ describe("cleanupClause (rule 3: old mistakes, always on)", () => {
 
   it("removes every test-build version name, including dotted -dev and -test builds", () => {
     const clause = cleanupClause();
-    for (const p of ["%-releasetest", "%-dev", "%-dev.%", "%-test.%"]) expect(clause).toContain(`blob3 LIKE '${p}'`);
+    for (const p of ["%-releasetest", "%-dev", "%-dev.%", "%-test", "%-test.%"]) expect(clause).toContain(`blob3 LIKE '${p}'`);
   });
 
   it("removes the release walk-through's GitHub machines by version, system and minutes", () => {

@@ -87,7 +87,7 @@ const HISTORICAL_CI_VERSIONS = [
 
 // Version names only test builds carry. The app now refuses to send from them
 // (rule 1; -test since 2026-12-13); these remove what older builds sent (e.g. 1.3.0-dev, 1.3.3-test.1).
-const TEST_BUILD_PATTERNS = ["%-releasetest", "%-dev", "%-dev.%", "%-test.%"] as const;
+const TEST_BUILD_PATTERNS = ["%-releasetest", "%-dev", "%-dev.%", "%-test", "%-test.%"] as const;
 
 // The release walk-through installed the REAL release on GitHub's Windows and Mac
 // machines before rule 1 knew about CI machines, and each counted as a new user.

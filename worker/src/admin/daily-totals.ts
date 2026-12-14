@@ -16,8 +16,12 @@ const BACKFILL_DAYS = 60;
 const REFRESH_DAYS = 7;
 // When the counting rules (lib/admin-filter.ts) last changed, in unix seconds. A saved
 // day older than this inside the 60-day window is recomputed once with today's rules.
-// Bump it whenever a rule changes what counts. 2026-12-14: the three rules + cleanup list.
-export const RULES_CHANGED = Date.UTC(2026, 11, 14) / 1000;
+// Bump it whenever a rule changes what counts. WHY a date AFTER the expected deploy: the
+// old code keeps saving nightly until this ships, stamping old-rule rows with a newer
+// time; a date past the deploy still catches them (until then every night simply
+// recomputes the window, which is harmless). Set at merge time: the three rules +
+// cleanup list (2026-12-13), deploy expected well before 2026-12-31.
+export const RULES_CHANGED = Date.UTC(2026, 11, 31) / 1000;
 
 export async function saveDailyTotals(env: Env, now: Date = new Date()): Promise<number> {
   const today = now.toISOString().slice(0, 10);
