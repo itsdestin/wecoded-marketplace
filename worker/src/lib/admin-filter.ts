@@ -10,12 +10,25 @@
 // timestamp expression, falls back to plain `timestamp`).
 import type { Env } from "../types";
 
-// Returns "AND blob2 NOT IN ('hash1','hash2',...)" or "" if filter disabled.
+// ─── What the owner's numbers count: three rules ─────────────────────────────
+// Destin, 2026-12-13: "simplify the logic for what we include/exclude". Every
+// exclusion is one of three rules, each kept in ONE place:
+//   1. A test copy never sends. Decided in the app (`analyticsSuppression` in
+//      youcoded desktop/src/main/analytics-service.ts); nothing to filter here.
+//   2. Your devices send, marked as yours: myDevicesClause(). The team mark the
+//      app sets (blob8) plus the hand-kept KNOWN_DEV_DEVICES list. The dashboard's
+//      one switch, "Include my devices" (include_admins=1), lets them back in.
+//   3. Old mistakes are cleaned up: cleanupClause(). A fixed, dated list of
+//      check-ins sent before rule 1 caught them. Always on; no switch reaches it.
+// countedClause() is 2 + 3; every admin query that counts devices uses it.
+// (The old "Hide test builds" and "Hide one-day devices" switches were removed:
+// rule 1 and rule 3 replace the first; the second hid real one-time users.)
+
+// The hand-kept list of the owner's device hashes, as quoted SQL literals.
 // Each comma-separated token is scanned for exactly one run of 64 consecutive
 // hex characters — the first such run is the hash. Any surrounding injection
 // characters (apostrophes, semicolons, SQL keywords) are non-hex and thus
 // not captured. Tokens with no 64-hex run are dropped.
-// The hand-kept list of the owner's device hashes, as quoted SQL literals.
 function knownDevHashes(env: Env): string[] {
   const raw = env.KNOWN_DEV_DEVICES ?? "";
   if (!raw) return [];
@@ -36,23 +49,24 @@ function knownDevHashes(env: Env): string[] {
   return hashes;
 }
 
-// Leaves out the owner's and contributors' devices: anything the app marked as a
-// team device (blob8, analytics deck D-2, 2026-10-31) plus the hand-kept hash list.
-// Returns "" only when the owner asked to include them ("My devices").
-export function adminFilterClause(env: Env, includeAdmins: boolean): string {
-  if (includeAdmins) return "";
+// RULE 2. Leaves out the owner's and contributors' devices: anything the app
+// marked as a team device (blob8, analytics deck D-2, 2026-10-31) plus the
+// hand-kept hash list. Returns "" only when the owner asked to include them.
+export function myDevicesClause(env: Env, includeMine: boolean): string {
+  if (includeMine) return "";
   const hashes = knownDevHashes(env);
   const team = "AND blob8 != 'team'";
   return hashes.length ? `${team} AND blob2 NOT IN (${hashes.join(",")})` : team;
 }
 
-// "blob2 IN (…)" for the hand-kept list, or "" when it is empty — used only to
-// COUNT how many devices the list left out (deck D-5), never to return them.
-export function knownDevInClause(env: Env): string {
+// The rows rule 2 leaves out, as one condition — used only to COUNT them
+// (/excluded), never to return them.
+export function myDevicesRows(env: Env): string {
   const hashes = knownDevHashes(env);
-  return hashes.length ? `AND blob2 IN (${hashes.join(",")})` : "";
+  return hashes.length ? `(blob8 = 'team' OR blob2 IN (${hashes.join(",")}))` : "blob8 = 'team'";
 }
 
+// ── RULE 3: the cleanup list ──
 // Historical packaged smoke tests reported ordinary beta versions before the
 // client learned to suppress analytics. Keep this user-approved list exact:
 // broad prerelease patterns would erase other real beta users too.
@@ -71,8 +85,63 @@ const HISTORICAL_CI_VERSIONS = [
   "1.3.0-beta.86",
 ] as const;
 
-export function historicalCiVersionClause(): string {
-  return `AND blob3 NOT IN (${HISTORICAL_CI_VERSIONS.map((version) => `'${version}'`).join(",")})`;
+// Version names only test builds carry. The app now refuses to send from them
+// (rule 1; -test since 2026-12-13); these remove what older builds sent (e.g. 1.3.0-dev, 1.3.3-test.1).
+const TEST_BUILD_PATTERNS = ["%-releasetest", "%-dev", "%-dev.%", "%-test", "%-test.%"] as const;
+
+// Automated machines that installed the REAL release and counted as new users: the
+// release walk-through on GitHub's Windows and Mac machines (before rule 1 knew about
+// CI machines), and Microsoft's winget validation, which installs each submitted
+// version on a fresh Windows machine. Times are UTC, a few minutes wide, from the run
+// logs or the winget pull request's validation run. WHY a time window and not
+// the device: a runner's device id cannot be recovered afterwards. A runner is a
+// fresh machine, so dropping its rows removes it entirely; a real user on the same
+// version and system inside the same few minutes would drop too (accepted).
+// Adding a run is one line.
+interface RunnerWindow { from: string; to: string; version: string; systems: readonly ("win" | "mac")[]; why: string }
+const RUNNER_WINDOWS: readonly RunnerWindow[] = [
+  { from: "2026-11-03 03:44:00", to: "2026-11-03 03:50:00", version: "1.3.3", systems: ["win", "mac"], why: "release walk-through run 41573958801" },
+  { from: "2026-12-13 10:55:00", to: "2026-12-13 10:59:00", version: "1.3.4", systems: ["win", "mac"], why: "release walk-through run 49100838845" },
+  { from: "2026-12-13 11:56:00", to: "2026-12-13 12:05:00", version: "1.3.4", systems: ["win", "mac"], why: "release walk-through runs 49106506219, 49106847911" },
+  // Validation ran 03:41–04:46; the one new 1.3.5 device checked in once, 03:50–03:53,
+  // with no website download click that day (Destin, 2026-12-14: "clean it up").
+  { from: "2026-12-14 03:48:00", to: "2026-12-14 03:56:00", version: "1.3.5", systems: ["win"], why: "winget validation of microsoft/winget-pkgs#505873" },
+];
+
+// One row is a cleanup row when any part of the list matches it.
+// Constant text: nothing from a request reaches it.
+function cleanupRows(): string {
+  const ci = `blob3 IN (${HISTORICAL_CI_VERSIONS.map((v) => `'${v}'`).join(",")})`;
+  const testBuilds = TEST_BUILD_PATTERNS.map((p) => `blob3 LIKE '${p}'`).join(" OR ");
+  const runners = RUNNER_WINDOWS.map((w) =>
+    `(blob4 = 'desktop' AND blob5 IN (${w.systems.map((o) => `'${o}'`).join(",")}) AND blob3 = '${w.version}' AND timestamp >= toDateTime('${w.from}') AND timestamp < toDateTime('${w.to}'))`
+  ).join(" OR ");
+  return `(${ci} OR ${testBuilds} OR ${runners})`;
+}
+
+// RULE 3, applied everywhere, including "first seen" (new devices, retention).
+// WHY one clause everywhere (Destin, 2026-12-13: one place per rule) although a
+// version filter can move a device's first day (see /installs). Where that can
+// touch a real person, and why it is accepted:
+// - the historical CI list includes published betas (1.3.0-beta.86) that real
+//   testers may have run; such a tester's first day moves to their next version.
+//   Those builds are from September 2026, so their check-ins leave the 90-day
+//   store within days of this change (2026-12-13).
+// - a computer that once ran a -dev/-test build (owner, contributors) has its first
+//   day moved to its first release day.
+// - a real user on the same version and system inside a runner window (minutes).
+export function cleanupClause(): string {
+  return `AND NOT ${cleanupRows()}`;
+}
+
+// The rows rule 3 removes, to COUNT them (/excluded).
+export function cleanupRowsClause(): string {
+  return `AND ${cleanupRows()}`;
+}
+
+// Rules 2 + 3: what every device count uses.
+export function countedClause(env: Env, includeMine: boolean): string {
+  return `${myDevicesClause(env, includeMine)} ${cleanupClause()}`.trim();
 }
 
 // Returns "AND timestamp > toDateTime('<iso>')" or "" if cutover disabled.
@@ -141,53 +210,4 @@ export function platformClause(raw: string | undefined): string {
 export function versionClause(raw: string | undefined): string {
   if (raw === undefined || !/^[0-9A-Za-z.+-]{1,64}$/.test(raw)) return "";
   return `AND blob3 = '${raw}'`;
-}
-
-// Returns a clause excluding test builds (side-by-side `-releasetest` APKs and
-// `-dev` desktop builds) when `hide_test=1`, else "". Constant text — no input
-// is interpolated.
-export function hideTestClause(raw: string | undefined): string {
-  if (raw !== "1") return "";
-  return "AND blob3 NOT LIKE '%-releasetest' AND blob3 NOT LIKE '%-dev'";
-}
-
-// "Hide one-day devices" (Destin, 2026-11-05): devices whose every check-in fell
-// on a single UTC day, and that day is at least 2 days old (so today's and
-// yesterday's brand-new installs aren't hidden before they've had a chance to
-// come back). Returns "AND blob2 NOT IN (…)" or "".
-//
-// WHY two steps instead of one SQL statement: Analytics Engine has no JOIN and
-// no IN-subquery support we can rely on, so the Worker first asks for the list,
-// then splices it in — the same shape as the KNOWN_DEV_DEVICES list. The hashes
-// never leave the Worker (never returned, never logged).
-// WHY the hex check: blob2 is whatever a client sent, so a hash that isn't
-// exactly 64 hex chars is dropped rather than spliced into SQL.
-// WHY the 5-minute cache: the dashboard fires a dozen requests per load; this
-// keeps it to one extra query per load instead of one per chart.
-const ONE_DAY_TTL_MS = 5 * 60 * 1000;
-let oneDayCache: { at: number; clause: string } | null = null;
-
-export async function oneDayDevicesClause(
-  env: Env,
-  raw: string | undefined,
-  run: (sql: string) => Promise<Array<{ device: string }>>
-): Promise<string> {
-  if (raw !== "1") return "";
-  if (oneDayCache && Date.now() - oneDayCache.at < ONE_DAY_TTL_MS) return oneDayCache.clause;
-  const rows = await run(
-    `SELECT blob2 AS device FROM (
-       SELECT blob2, count(DISTINCT toDate(timestamp)) AS days, MAX(timestamp) AS last_seen
-       FROM youcoded_app_events
-       WHERE blob1 = 'heartbeat' ${cutoverClause(env)}
-       GROUP BY blob2
-     )
-     WHERE days = 1 AND last_seen < NOW() - INTERVAL '2' DAY`
-  );
-  const hashes = rows
-    .map((r) => String(r.device ?? "").toLowerCase())
-    .filter((h) => /^[a-f0-9]{64}$/.test(h))
-    .map((h) => `'${h}'`);
-  const clause = hashes.length ? `AND blob2 NOT IN (${hashes.join(",")})` : "";
-  oneDayCache = { at: Date.now(), clause };
-  return clause;
 }

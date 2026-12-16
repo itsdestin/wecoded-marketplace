@@ -1,6 +1,7 @@
 import { env, SELF } from "cloudflare:test";
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 import { createTestAccount, issueTestSession } from "./helpers";
+import { cleanupClause } from "../src/lib/admin-filter";
 
 // Admin caller: an account whose github identity id matches ADMIN_USER_IDS
 // ("424242" in [env.test.vars]). isAdminAccount looks this up in `identities`.
@@ -37,20 +38,29 @@ async function sqlFor(token: string, path: string): Promise<string> {
 }
 
 // Params that must never leak into the SQL: an unsupported platform, a version
-// carrying a quote, a non-numeric offset and a non-"1" hide_test.
+// carrying a quote, a non-numeric offset, and the retired hide_test /
+// hide_one_day switches (now ignored).
 const INVALID_FILTERS =
-  `platform=ios&version=${encodeURIComponent("1';DROP")}&tz_offset=abc&hide_test=yes`;
+  `platform=ios&version=${encodeURIComponent("1';DROP")}&tz_offset=abc&hide_one_day=1`;
 
-function expectNoRowFilters(sql: string) {
+// The cleanup list (rule 3) is always in the SQL and itself names versions and
+// systems, so it is taken out before looking for a USER filter's shape.
+function withoutCleanup(sql: string): string {
+  return sql.split(cleanupClause()).join(" ");
+}
+
+function expectNoRowFilters(fullSql: string) {
+  const sql = withoutCleanup(fullSql);
   expect(sql).not.toContain("AND blob4 =");
   expect(sql).not.toContain("AND (blob4");
-  expect(sql).not.toContain("blob3 =");
-  expect(sql).not.toContain("NOT LIKE");
+  expect(withoutCleanup(sql)).not.toContain("AND blob3 = '");
   expect(sql).not.toContain("MINUTE");
   expect(sql).not.toContain("DROP");
 }
 
-describe("historical CI-version exclusion", () => {
+const CLEANUP = "AND NOT (blob3 IN ('1.2.4-releasetest'";
+
+describe("cleanup list (rule 3)", () => {
   beforeEach(async () => { await clearAuth(); mockCfSql([]); });
   afterEach(() => { globalThis.fetch = origFetch; });
 
@@ -69,20 +79,43 @@ describe("historical CI-version exclusion", () => {
 
     for (const endpoint of endpoints) {
       const sql = await sqlFor(token, endpoint);
-      expect(sql, endpoint).toContain("blob3 NOT IN");
+      expect(sql, endpoint).toContain(CLEANUP);
       expect(sql, endpoint).toContain("'1.3.0-beta.86'");
       expect(sql, endpoint).not.toContain("'1.3.0-beta.80'");
     }
   });
 
-  it("does not rewrite install or retention history by filtering version rows", async () => {
+  it("also applies to new devices, retention, setup steps and lapsed devices", async () => {
     const token = await seedAdmin();
     for (const endpoint of [
       "/admin/analytics/installs?include_admins=1",
       "/admin/analytics/retention?include_admins=1",
+      "/admin/analytics/new-by-os?include_admins=1",
+      "/admin/analytics/milestones?include_admins=1",
+      "/admin/analytics/lapsed?include_admins=1",
+      "/admin/analytics/os?include_admins=1",
     ]) {
-      expect(await sqlFor(token, endpoint), endpoint).not.toContain("blob3 NOT IN");
+      expect(await sqlFor(token, endpoint), endpoint).toContain(CLEANUP);
     }
+  });
+
+  it("removes the release walk-through's GitHub machines", async () => {
+    const token = await seedAdmin();
+    const sql = await sqlFor(token, "/admin/analytics/installs");
+    expect(sql).toContain("blob3 = '1.3.4' AND timestamp >= toDateTime('2026-12-13 10:55:00')");
+  });
+
+  it("ignores the retired hide_test and hide_one_day switches", async () => {
+    const token = await seedAdmin();
+    for (const endpoint of ["dau", "mau", "versions", "installs", "weekly", "os"]) {
+      const plain = await sqlFor(token, `/admin/analytics/${endpoint}`);
+      const withOld = await sqlFor(token, `/admin/analytics/${endpoint}?hide_test=1&hide_one_day=1`);
+      expect(withOld, endpoint).toBe(plain);
+    }
+    // hide_one_day used to run a second query first; now there is only one.
+    const before = (globalThis.fetch as any).mock.calls.length;
+    await sqlFor(token, "/admin/analytics/dau?hide_one_day=1");
+    expect((globalThis.fetch as any).mock.calls.length - before).toBe(1);
   });
 });
 
@@ -135,7 +168,7 @@ describe("GET /admin/analytics/dau", () => {
     });
     const sql = (globalThis.fetch as any).mock.calls[0][1].body as string;
     expect(sql).not.toContain("blob2 NOT IN");
-    expect(sql).toContain("blob3 NOT IN");
+    expect(sql).toContain(CLEANUP);
   });
 
   it("without params keeps the original N-day UTC window (older callers unchanged)", async () => {
@@ -146,17 +179,16 @@ describe("GET /admin/analytics/dau", () => {
     expectNoRowFilters(sql);
   });
 
-  it("applies tz_offset, platform, version and hide_test", async () => {
+  it("applies tz_offset, platform, version", async () => {
     const token = await seedAdmin();
     const sql = await sqlFor(
       token,
-      "/admin/analytics/dau?days=7&tz_offset=-300&platform=android&version=1.2.3&hide_test=1"
+      "/admin/analytics/dau?days=7&tz_offset=-300&platform=android&version=1.2.3"
     );
     expect(sql).toContain("toDate((timestamp - INTERVAL '300' MINUTE)) AS day");
     expect(sql).toContain("INTERVAL '8' DAY");
     expect(sql).toContain("AND (blob4 = 'android' OR blob5 = '')");
     expect(sql).toContain("AND blob3 = '1.2.3'");
-    expect(sql).toContain("AND blob3 NOT LIKE '%-releasetest' AND blob3 NOT LIKE '%-dev'");
   });
 
   it("drops invalid params and clamps days", async () => {
@@ -187,16 +219,15 @@ describe("GET /admin/analytics/mau", () => {
     expectNoRowFilters(sql);
   });
 
-  it("applies platform, version and hide_test but not tz_offset", async () => {
+  it("applies platform, version but not tz_offset", async () => {
     const token = await seedAdmin();
     const sql = await sqlFor(
       token,
-      "/admin/analytics/mau?platform=desktop&version=1.0&hide_test=1&tz_offset=60"
+      "/admin/analytics/mau?platform=desktop&version=1.0&tz_offset=60"
     );
     expect(sql).toContain("INTERVAL '30' DAY");
     expect(sql).toContain("AND blob4 = 'desktop'");
     expect(sql).toContain("AND blob3 = '1.0'");
-    expect(sql).toContain("NOT LIKE '%-dev'");
     expect(sql).not.toContain("MINUTE");
   });
 
@@ -236,16 +267,15 @@ describe("GET /admin/analytics/versions", () => {
     expectNoRowFilters(sql);
   });
 
-  it("applies days, platform and hide_test but not version", async () => {
+  it("applies days, platform but not version", async () => {
     const token = await seedAdmin();
     const sql = await sqlFor(
       token,
-      "/admin/analytics/versions?days=7&platform=android&hide_test=1&version=1.0"
+      "/admin/analytics/versions?days=7&platform=android&version=1.0"
     );
     expect(sql).toContain("INTERVAL '7' DAY");
     expect(sql).toContain("AND (blob4 = 'android' OR blob5 = '')");
-    expect(sql).toContain("NOT LIKE '%-releasetest'");
-    expect(sql).not.toContain("blob3 =");
+    expect(withoutCleanup(sql)).not.toContain("AND blob3 = '");
   });
 
   it("clamps days and drops invalid params", async () => {
@@ -273,14 +303,13 @@ describe("GET /admin/analytics/platforms", () => {
     expectNoRowFilters(sql);
   });
 
-  it("applies version and hide_test but not platform", async () => {
+  it("applies version but not platform", async () => {
     const token = await seedAdmin();
     const sql = await sqlFor(
       token,
-      "/admin/analytics/platforms?version=1.0&hide_test=1&platform=android"
+      "/admin/analytics/platforms?version=1.0&platform=android"
     );
     expect(sql).toContain("AND blob3 = '1.0'");
-    expect(sql).toContain("NOT LIKE '%-dev'");
     expect(sql).not.toContain("AND blob4 =");
   expect(sql).not.toContain("AND (blob4");
   });
@@ -318,7 +347,7 @@ describe("GET /admin/analytics/countries", () => {
     expect(await sqlFor(token, "/admin/analytics/countries?days=7 OR 1=1")).toBe(plain);
     const filtered = await sqlFor(
       token,
-      "/admin/analytics/countries?platform=android&version=1.0&hide_test=1&tz_offset=60"
+      "/admin/analytics/countries?platform=android&version=1.0&tz_offset=60"
     );
     expect(filtered).toBe(plain);
   });
@@ -366,7 +395,7 @@ describe("GET /admin/analytics/regions", () => {
     expect(await sqlFor(token, "/admin/analytics/regions?days=7 OR 1=1")).toBe(plain);
     const filtered = await sqlFor(
       token,
-      "/admin/analytics/regions?platform=android&version=1.0&hide_test=1&tz_offset=60"
+      "/admin/analytics/regions?platform=android&version=1.0&tz_offset=60"
     );
     expect(filtered).toBe(plain);
   });
@@ -397,12 +426,12 @@ describe("GET /admin/analytics/installs (derived from first-seen)", () => {
     const token = await seedAdmin();
     const sql = await sqlFor(
       token,
-      "/admin/analytics/installs?tz_offset=60&platform=desktop&hide_test=1&version=1.0"
+      "/admin/analytics/installs?tz_offset=60&platform=desktop&version=1.0"
     );
     expect(sql).toContain("MIN((timestamp + INTERVAL '60' MINUTE)) AS first_seen");
     expect(sql).toContain("toDate(toStartOfDay(first_seen)) AS day");
     expect(sql).toContain("AND blob4 = 'desktop'");
-    expect(sql).not.toContain("blob3");
+    expect(withoutCleanup(sql)).not.toContain("blob3");
     expect(sql).not.toContain("NOT LIKE");
   });
 
@@ -443,17 +472,16 @@ describe("GET /admin/analytics/active-by-version", () => {
     expectNoRowFilters(sql);
   });
 
-  it("applies tz_offset, platform and hide_test but not version", async () => {
+  it("applies tz_offset, platform but not version", async () => {
     const token = await seedAdmin();
     const sql = await sqlFor(
       token,
-      "/admin/analytics/active-by-version?days=14&tz_offset=120&platform=android&hide_test=1&version=1.0"
+      "/admin/analytics/active-by-version?days=14&tz_offset=120&platform=android&version=1.0"
     );
     expect(sql).toContain("toDate((timestamp + INTERVAL '120' MINUTE)) AS day");
     expect(sql).toContain("INTERVAL '15' DAY");
     expect(sql).toContain("AND (blob4 = 'android' OR blob5 = '')");
-    expect(sql).toContain("NOT LIKE '%-dev'");
-    expect(sql).not.toContain("blob3 =");
+    expect(withoutCleanup(sql)).not.toContain("AND blob3 = '");
   });
 
   it("drops invalid params and clamps days", async () => {
@@ -492,17 +520,16 @@ describe("GET /admin/analytics/weekly", () => {
     expectNoRowFilters(sql);
   });
 
-  it("applies weeks, tz_offset, platform, version and hide_test", async () => {
+  it("applies weeks, tz_offset, platform, version", async () => {
     const token = await seedAdmin();
     const sql = await sqlFor(
       token,
-      "/admin/analytics/weekly?weeks=2&tz_offset=-60&platform=desktop&version=1.4.0&hide_test=1"
+      "/admin/analytics/weekly?weeks=2&tz_offset=-60&platform=desktop&version=1.4.0"
     );
     expect(sql).toContain("toStartOfWeek((timestamp - INTERVAL '60' MINUTE)) AS week");
     expect(sql).toContain("INTERVAL '21' DAY");
     expect(sql).toContain("AND blob4 = 'desktop'");
     expect(sql).toContain("AND blob3 = '1.4.0'");
-    expect(sql).toContain("NOT LIKE '%-releasetest'");
   });
 
   it("clamps weeks and drops invalid params", async () => {
@@ -550,18 +577,18 @@ describe("GET /admin/analytics/retention", () => {
     expectNoRowFilters(sql);
   });
 
-  it("applies weeks, tz_offset and platform but not version or hide_test", async () => {
+  it("applies weeks, tz_offset and platform but not version", async () => {
     const token = await seedAdmin();
     const sql = await sqlFor(
       token,
-      "/admin/analytics/retention?weeks=4&tz_offset=120&platform=desktop&version=1.0&hide_test=1"
+      "/admin/analytics/retention?weeks=4&tz_offset=120&platform=desktop&version=1.0"
     );
     expect(sql).toContain(
       "MIN((timestamp + INTERVAL '120' MINUTE)) AS first_seen, MAX((timestamp + INTERVAL '120' MINUTE)) AS last_seen"
     );
     expect(sql).toContain("INTERVAL '28' DAY");
     expect(sql).toContain("AND blob4 = 'desktop'");
-    expect(sql).not.toContain("blob3");
+    expect(withoutCleanup(sql)).not.toContain("blob3");
     expect(sql).not.toContain("NOT LIKE");
   });
 
@@ -612,12 +639,18 @@ describe("analytics dashboard additions: systems, setup steps, exclusions, lapse
     expect(await sqlFor(token, "/admin/analytics/dau?include_admins=1")).not.toContain("blob8");
   });
 
-  it("reports how many team devices were left out", async () => {
+  it("reports one count per server rule: your devices and the cleanup list", async () => {
     const token = await seedAdmin();
     mockCfSql([{ devices: 3 }]);
-    const res = await SELF.fetch("https://test.local/admin/analytics/excluded", { headers: { Authorization: `Bearer ${token}` } });
+    const res = await SELF.fetch("https://test.local/admin/analytics/excluded?days=7", { headers: { Authorization: `Bearer ${token}` } });
     expect(res.status).toBe(200);
-    expect((await res.json() as any).teamDevices).toBe(3);
+    expect(await res.json()).toEqual({ myDevices: 3, cleanedUp: 3, days: 7 });
+    const [mine, cleaned] = (globalThis.fetch as any).mock.calls.map((c: any[]) => c[1].body as string);
+    expect(mine).toContain(`AND (blob8 = 'team' OR blob2 IN ('${"a".repeat(64)}'))`);
+    expect(mine).toContain("INTERVAL '7' DAY");
+    // Cleaned-up devices are counted outside your own devices, so none is counted twice.
+    expect(cleaned).toContain("AND (blob3 IN ('1.2.4-releasetest'");
+    expect(cleaned).toContain("AND blob8 != 'team'");
   });
 
   it("counts devices not seen for 14 days as stopped", async () => {
@@ -645,30 +678,51 @@ describe("analytics dashboard additions: systems, setup steps, exclusions, lapse
     const rows = await res.json() as any[];
     expect(rows.map((r) => [r.day, r.platform, r.active])).toEqual([["2026-10-29", "android", 2], ["2026-10-29", "desktop", 7]]);
   });
-});
 
-// "Hide one-day devices" (2026-11-05): the Worker first asks for the one-day list,
-// then splices those hashes into the chart's query. Geography ignores it.
-describe("hide_one_day filter", () => {
-  const good = "c".repeat(64); // not the test env's KNOWN_DEV_DEVICES ("a"×64)
-  beforeEach(async () => {
-    await clearAuth();
-    // Every AE call answers with one valid hash and one that would break the SQL.
-    mockCfSql([{ device: good }, { device: "x') OR 1=1 --" }]);
+  it("nightly totals count with your devices and the cleanup list left out", async () => {
+    const { saveDailyTotals } = await import("../src/admin/daily-totals");
+    mockCfSql([]);
+    await saveDailyTotals(env as any, new Date("2026-12-20T06:17:00Z"));
+    const sqls = (globalThis.fetch as any).mock.calls.map((c: any[]) => c[1].body as string);
+    expect(sqls).toHaveLength(2);
+    for (const sql of sqls) {
+      expect(sql).toContain(CLEANUP);
+      expect(sql).toContain("blob8 != 'team'");
+    }
   });
-  afterEach(() => { globalThis.fetch = origFetch; });
 
-  it("leaves out one-day devices, drops non-hex values, and skips geography", async () => {
-    const token = await seedAdmin();
-    const dau = await sqlFor(token, "/admin/analytics/dau?hide_one_day=1");
-    expect(dau).toContain(`AND blob2 NOT IN ('${good}')`);
-    expect(dau).not.toContain("OR 1=1");
+  it("re-saves an old day saved under older counting rules, and keeps one saved since", async () => {
+    const { saveDailyTotals, RULES_CHANGED } = await import("../src/admin/daily-totals");
+    await env.DB.prepare("DELETE FROM app_daily_totals").run();
+    const before = RULES_CHANGED - 86400, after = RULES_CHANGED + 86400;
+    const ins = "INSERT INTO app_daily_totals(day,platform,active,new_devices,saved_at) VALUES(?,?,?,?,?)";
+    await env.DB.batch([
+      env.DB.prepare(ins).bind("2026-11-03", "desktop", 5, 3, before), // old rules: recomputed
+      env.DB.prepare(ins).bind("2026-11-04", "desktop", 4, 1, before), // old rules, nothing left now: zeroed
+      env.DB.prepare(ins).bind("2026-11-05", "desktop", 9, 9, after),  // already under new rules: kept
+    ]);
+    mockCfSql([
+      { day: "2026-11-03", platform: "desktop", devices: 3 },
+      { day: "2026-11-05", platform: "desktop", devices: 1 },
+    ]);
+    await saveDailyTotals(env as any, new Date("2026-12-20T06:17:00Z"));
+    const rows = (await env.DB.prepare("SELECT day, active, new_devices FROM app_daily_totals ORDER BY day").all<any>()).results;
+    expect(rows.map((r: any) => [r.day, r.active, r.new_devices])).toEqual([
+      ["2026-11-03", 3, 3],
+      ["2026-11-04", 0, 0],
+      ["2026-11-05", 9, 9],
+    ]);
+  });
 
-    const plain = await sqlFor(token, "/admin/analytics/dau");
-    expect(plain).not.toContain(good);
-
-    const countries = await sqlFor(token, "/admin/analytics/countries?hide_one_day=1");
-    expect(countries).not.toContain(good);
+  it("an empty answer from Analytics Engine never wipes saved history", async () => {
+    const { saveDailyTotals, RULES_CHANGED } = await import("../src/admin/daily-totals");
+    await env.DB.prepare("DELETE FROM app_daily_totals").run();
+    await env.DB.prepare("INSERT INTO app_daily_totals(day,platform,active,new_devices,saved_at) VALUES(?,?,?,?,?)")
+      .bind("2026-11-03", "desktop", 5, 3, RULES_CHANGED - 86400).run();
+    mockCfSql([]);
+    await saveDailyTotals(env as any, new Date("2026-12-20T06:17:00Z"));
+    const row = await env.DB.prepare("SELECT active FROM app_daily_totals WHERE day = '2026-11-03'").first<any>();
+    expect(row.active).toBe(5);
   });
 });
 
@@ -717,6 +771,8 @@ describe("GET /admin/analytics/day", () => {
     expect(steps.length).toBe(1);
     expect(steps[0]).toContain("count(DISTINCT blob2) AS devices");
     for (const sql of sqls) {
+      // Every part of the day — totals, new devices, setup steps — follows the counting rules.
+      expect(sql).toContain(CLEANUP);
       expect(sql).toContain("toDateTime('2026-11-05 00:00:00')");
       expect(sql).toContain("toDateTime('2026-11-06 00:00:00')");
       expect(sql).toContain("(timestamp - INTERVAL '420' MINUTE)");
@@ -728,9 +784,9 @@ describe("GET /admin/analytics/day", () => {
     expect(breakdown).not.toMatch(/SELECT[^]*\bblob2 AS/);
   });
 
-  it("applies platform, version and hide_test to the day, but not to new devices", async () => {
+  it("applies platform, version to the day, but not to new devices", async () => {
     const token = await seedAdmin();
-    await SELF.fetch("https://test.local/admin/analytics/day?date=2026-11-05&platform=mac&version=1.3.1&hide_test=1", {
+    await SELF.fetch("https://test.local/admin/analytics/day?date=2026-11-05&platform=mac&version=1.3.1", {
       headers: { Authorization: `Bearer ${token}` },
     });
     const sqls = allSql();
@@ -740,7 +796,6 @@ describe("GET /admin/analytics/day", () => {
     for (const sql of sqls) expect(sql).toContain("AND blob4 = 'desktop' AND blob5 = 'mac'");
     for (const sql of sqls.filter((s) => !fresh.includes(s))) {
       expect(sql).toContain("AND blob3 = '1.3.1'");
-      expect(sql).toContain("NOT LIKE '%-releasetest'");
     }
     for (const sql of fresh) {
       expect(sql).not.toContain("blob3 = '1.3.1'");
