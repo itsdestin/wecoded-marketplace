@@ -28,15 +28,18 @@ export const github = Object.assign(async function github(pathOrUrl) {
   const token = process.env.GITHUB_TOKEN;
   if (!token) throw new Error("GITHUB_TOKEN is required for GitHub API calls");
   const url = pathOrUrl.startsWith("http") ? pathOrUrl : `${GH_API}${pathOrUrl}`;
-  const ask = () => fetch(url, { headers: { Authorization: `Bearer ${token}`, Accept: "application/vnd.github+json", "User-Agent": "wecoded-catalog" } });
+  // A dropped connection makes fetch throw rather than answer; it is held as `down` so it can be retried too.
+  const ask = () => fetch(url, { headers: { Authorization: `Bearer ${token}`, Accept: "application/vnd.github+json", "User-Agent": "wecoded-catalog" } })
+    .catch((err) => ({ down: err }));
   let res = await ask();
-  // WHY: one brief GitHub hiccup (a 502 on one of ~170 lookups, seen 2026-12-19) failed a whole source and
-  // emailed Destin. Two more tries, a few seconds apart; a real outage still fails the run.
+  // WHY: one brief hiccup (a 502, then a dropped connection, on one of ~170 lookups, both seen 2026-12-19) failed
+  // a whole source and emailed Destin. Two more tries, a few seconds apart; a real outage still fails the run.
   for (const ms of github.retryWaitsMs) {
-    if (res.status < 500) break;
+    if (!res.down && res.status < 500) break;
     await new Promise((r) => setTimeout(r, ms));
     res = await ask();
   }
+  if (res.down) throw res.down;
   const remaining = Number(res.headers.get("x-ratelimit-remaining") ?? "1000");
   github.remaining = remaining;
   if (res.status === 403 && remaining === 0) throw new RateLimited(`GitHub rate limit hit (resets ${res.headers.get("x-ratelimit-reset")})`);
