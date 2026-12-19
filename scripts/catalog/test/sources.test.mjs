@@ -84,9 +84,9 @@ test("cursorrules: one prompt row per .mdc, CC0, text inline", () => {
 test("github: a brief 5xx or dropped connection is retried, a lasting one still fails, a 422 is not retried", async (t) => {
   const waits = github.retryWaitsMs, token = process.env.GITHUB_TOKEN;
   github.retryWaitsMs = [0, 0]; process.env.GITHUB_TOKEN = "t";
-  t.after(() => { github.retryWaitsMs = waits; if (token === undefined) delete process.env.GITHUB_TOKEN; else process.env.GITHUB_TOKEN = token; });
+  t.after(() => { github.retryWaitsMs = waits; github.outage = false; if (token === undefined) delete process.env.GITHUB_TOKEN; else process.env.GITHUB_TOKEN = token; });
   let calls = 0;
-  const answer = (...statuses) => { calls = 0; t.mock.method(globalThis, "fetch", async () => {
+  const answer = (...statuses) => { calls = 0; github.outage = false; t.mock.method(globalThis, "fetch", async () => {
     const status = statuses[Math.min(calls++, statuses.length - 1)];
     if (status === "dropped") throw new TypeError("fetch failed");
     return new Response("{}", { status });
@@ -95,5 +95,6 @@ test("github: a brief 5xx or dropped connection is retried, a lasting one still 
   answer("dropped", 200); assert.deepEqual(await github("/x"), {}); assert.equal(calls, 2);
   answer("dropped"); await assert.rejects(github("/x"), /fetch failed/); assert.equal(calls, 3);
   answer(502); await assert.rejects(github("/x"), /502/); assert.equal(calls, 3);
+  await assert.rejects(github("/y"), /502/); assert.equal(calls, 4);   // outage: no more waiting
   answer(422); await assert.rejects(github("/x"), (e) => e.status === 422); assert.equal(calls, 1);
 });

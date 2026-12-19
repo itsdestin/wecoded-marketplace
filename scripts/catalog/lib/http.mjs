@@ -34,11 +34,14 @@ export const github = Object.assign(async function github(pathOrUrl) {
   let res = await ask();
   // WHY: one brief hiccup (a 502, then a dropped connection, on one of ~170 lookups, both seen 2026-12-19) failed
   // a whole source and emailed Destin. Two more tries, a few seconds apart; a real outage still fails the run.
-  for (const ms of github.retryWaitsMs) {
+  // WHY `outage`: some callers carry on after a failure, ~420 calls in a row; waiting on each would outlast the
+  // job's 30 minutes. Once every try of one call has failed, later calls get a single try.
+  for (const ms of github.outage ? [] : github.retryWaitsMs) {
     if (!res.down && res.status < 500) break;
     await new Promise((r) => setTimeout(r, ms));
     res = await ask();
   }
+  if (res.down || res.status >= 500) github.outage = true;
   if (res.down) throw res.down;
   const remaining = Number(res.headers.get("x-ratelimit-remaining") ?? "1000");
   github.remaining = remaining;
@@ -49,7 +52,7 @@ export const github = Object.assign(async function github(pathOrUrl) {
   // commit name) from "GitHub is having trouble" (5xx), which must still fail the run.
   if (!res.ok) throw Object.assign(new Error(`GET ${url} → ${res.status}`), { status: res.status });
   return res.json();
-}, { remaining: Infinity, retryWaitsMs: [2000, 5000] });
+}, { remaining: Infinity, retryWaitsMs: [2000, 5000], outage: false });
 
 export function githubRaw(owner, repo, sha, path) {
   return getText(`https://raw.githubusercontent.com/${owner}/${repo}/${sha}/${path}`);
