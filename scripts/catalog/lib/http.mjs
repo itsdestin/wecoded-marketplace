@@ -28,7 +28,15 @@ export const github = Object.assign(async function github(pathOrUrl) {
   const token = process.env.GITHUB_TOKEN;
   if (!token) throw new Error("GITHUB_TOKEN is required for GitHub API calls");
   const url = pathOrUrl.startsWith("http") ? pathOrUrl : `${GH_API}${pathOrUrl}`;
-  const res = await fetch(url, { headers: { Authorization: `Bearer ${token}`, Accept: "application/vnd.github+json", "User-Agent": "wecoded-catalog" } });
+  const ask = () => fetch(url, { headers: { Authorization: `Bearer ${token}`, Accept: "application/vnd.github+json", "User-Agent": "wecoded-catalog" } });
+  let res = await ask();
+  // WHY: one brief GitHub hiccup (a 502 on one of ~170 lookups, seen 2026-12-19) failed a whole source and
+  // emailed Destin. Two more tries, a few seconds apart; a real outage still fails the run.
+  for (const ms of github.retryWaitsMs) {
+    if (res.status < 500) break;
+    await new Promise((r) => setTimeout(r, ms));
+    res = await ask();
+  }
   const remaining = Number(res.headers.get("x-ratelimit-remaining") ?? "1000");
   github.remaining = remaining;
   if (res.status === 403 && remaining === 0) throw new RateLimited(`GitHub rate limit hit (resets ${res.headers.get("x-ratelimit-reset")})`);
@@ -38,7 +46,7 @@ export const github = Object.assign(async function github(pathOrUrl) {
   // commit name) from "GitHub is having trouble" (5xx), which must still fail the run.
   if (!res.ok) throw Object.assign(new Error(`GET ${url} → ${res.status}`), { status: res.status });
   return res.json();
-}, { remaining: Infinity });
+}, { remaining: Infinity, retryWaitsMs: [2000, 5000] });
 
 export function githubRaw(owner, repo, sha, path) {
   return getText(`https://raw.githubusercontent.com/${owner}/${repo}/${sha}/${path}`);

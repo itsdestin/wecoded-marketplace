@@ -5,6 +5,7 @@ import copilot from "./fixtures/copilot-marketplace-sample.json" with { type: "j
 import fs from "node:fs";
 import { normalise as normaliseDocker } from "../sources/docker.mjs";
 import { normalise as normaliseCopilot, resolveExternal } from "../sources/awesome-copilot.mjs";
+import { github } from "../lib/http.mjs";
 import { normalise as normaliseRules } from "../sources/cursorrules.mjs";
 
 test("docker: slug from the map key, verified when Docker built the image, secrets/oauth/hosts → capabilities", () => {
@@ -78,4 +79,15 @@ test("cursorrules: one prompt row per .mdc, CC0, text inline", () => {
   assert.ok(row.prompt.includes("Jetpack Compose"));
   assert.equal(row.catalog.scan.status, "checked");
   assert.deepEqual(row.catalog.capabilities, []);
+});
+
+test("github: a brief 5xx is retried, a lasting one still fails, a 422 is not retried", async (t) => {
+  const waits = github.retryWaitsMs, token = process.env.GITHUB_TOKEN;
+  github.retryWaitsMs = [0, 0]; process.env.GITHUB_TOKEN = "t";
+  t.after(() => { github.retryWaitsMs = waits; if (token === undefined) delete process.env.GITHUB_TOKEN; else process.env.GITHUB_TOKEN = token; });
+  let calls = 0;
+  const answer = (...statuses) => { calls = 0; t.mock.method(globalThis, "fetch", async () => new Response("{}", { status: statuses[Math.min(calls++, statuses.length - 1)] })); };
+  answer(502, 200); assert.deepEqual(await github("/x"), {}); assert.equal(calls, 2);
+  answer(502); await assert.rejects(github("/x"), /502/); assert.equal(calls, 3);
+  answer(422); await assert.rejects(github("/x"), (e) => e.status === 422); assert.equal(calls, 1);
 });
