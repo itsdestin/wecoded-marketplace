@@ -3,6 +3,7 @@
 // As with docker.mjs, NOTHING here may vary per run — see the note in that file.
 import { getJson, github } from "../lib/http.mjs";
 import { makeEntry, slug } from "../lib/entry.mjs";
+import { isSafeGitRef } from "./wecoded.mjs";
 const REPO = "github/awesome-copilot", CLONE = `https://github.com/${REPO}.git`, RAW = `https://raw.githubusercontent.com/${REPO}/main`;
 
 export function normalise(marketplace, { repoSha, resolveRef, tree = [], unavailable = new Set() }) {
@@ -18,7 +19,7 @@ export function normalise(marketplace, { repoSha, resolveRef, tree = [], unavail
       const ref = p.source.ref;
       out.push(makeEntry({ ...common, id: `copilot-${slug(p.name)}`, itemType: "plugin", displayName: p.name, description: p.description, author: p.author?.name ?? p.source.repo.split("/")[0],
         repoUrl: `https://github.com/${p.source.repo}`, tags: (p.keywords ?? []).slice(0, 6), version: p.version,
-        sourceType: "url", sourceRef: `https://github.com/${p.source.repo}.git`, origin: "community", license: p.license, sourceCommit: resolveRef(p.source.repo, ref) ?? p.source.sha, upstreamId: `${p.source.repo}@${ref ?? "HEAD"}` }));
+        sourceType: "url", sourceRef: `https://github.com/${p.source.repo}.git`, origin: "community", license: p.license, sourceCommit: resolveRef(p.source.repo, ref, p.name), upstreamId: `${p.source.repo}@${ref ?? "HEAD"}` }));
     }
   }
   // Standalone items in the repo tree: skills, agents (specialists), instructions (prompts).
@@ -35,7 +36,9 @@ const titleCase = (s) => s.replace(/[-_]/g, " ").replace(/\b\w/g, (c) => c.toUpp
  *  422 is GitHub's answer for an unknown name in an existing repo (a missing repo is 404 → null).
  *  Any other failure is thrown: an outage must not read as "the plugin is gone". */
 async function commitOf(gh, repo, ref) {
-  try { return (await gh(`/repos/${repo}/commits/${ref}`))?.sha; }
+  // WHY: this list is third-party text and these values go into a GitHub address; `../` would reach another one.
+  if (!/^[\w.-]+\/[\w.-]+$/.test(repo) || !isSafeGitRef(ref) || repo.split("/").some((s) => /^\.+$/.test(s))) return undefined;
+  try { return (await gh(`/repos/${repo}/commits/${ref.split("/").map(encodeURIComponent).join("/")}`))?.sha; }
   catch (err) { if (err?.status === 422) return undefined; throw err; }
 }
 
@@ -50,6 +53,7 @@ async function commitOf(gh, repo, ref) {
 export async function resolveExternal(plugins, { gh = github, log = () => {} } = {}) {
   const refCache = new Map();
   const unavailable = new Set();
+  const recordedFor = new Map();
   const lookup = async (repo, ref) => {
     const k = `${repo}@${ref}`;
     if (!refCache.has(k)) refCache.set(k, await commitOf(gh, repo, ref ?? "HEAD"));
@@ -59,11 +63,15 @@ export async function resolveExternal(plugins, { gh = github, log = () => {} } =
     if (!p.source || typeof p.source !== "object" || !p.source.repo) continue;
     const { repo, ref, sha } = p.source;
     if (await lookup(repo, ref)) continue;
-    // WHY the shape check: this list is third-party text, and the value goes into a GitHub address.
-    if (/^[0-9a-f]{7,40}$/i.test(sha ?? "") && await lookup(repo, sha)) log(`WARNING ${p.name}: ${repo} has no "${ref ?? "HEAD"}"; using the commit awesome-copilot recorded (${sha.slice(0, 10)})`);
-    else { unavailable.add(p.name); log(`WARNING ${p.name}: ${repo} has no "${ref ?? "HEAD"}" and no usable recorded commit; left out`); }
+    const recorded = sha ? await lookup(repo, sha) : undefined;
+    if (recorded) {
+      // The full commit GitHub returned (the app compares it exactly to spot updates), kept per plugin: two
+      // plugins can share a dead tag and have different recorded commits.
+      recordedFor.set(p.name, recorded);
+      log(`WARNING ${p.name}: ${repo} has no "${ref ?? "HEAD"}"; using the commit awesome-copilot recorded (${recorded.slice(0, 10)})`);
+    } else { unavailable.add(p.name); log(`WARNING ${p.name}: ${repo} has no "${ref ?? "HEAD"}" and no usable recorded commit; left out`); }
   }
-  return { resolveRef: (repo, ref) => refCache.get(`${repo}@${ref}`), unavailable };
+  return { resolveRef: (repo, ref, name) => recordedFor.get(name) ?? refCache.get(`${repo}@${ref}`), unavailable };
 }
 
 export async function collect({ log }) {

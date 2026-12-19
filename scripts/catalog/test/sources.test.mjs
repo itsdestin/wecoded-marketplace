@@ -45,11 +45,14 @@ test("copilot: a dead tag uses the recorded commit, no commit at all drops only 
   const plugins = [
     { name: "good", source: { source: "github", repo: "a/good", ref: "v1" } },
     { name: "retagged", source: { source: "github", repo: "a/moved", ref: "v0.4.1", sha: "abc1234" } },
+    { name: "same-tag", source: { source: "github", repo: "a/moved", ref: "v0.4.1", sha: "def5678" } },
     { name: "dead-tag", source: { source: "github", repo: "a/moved", ref: "v9" } },
+    { name: "unsafe", source: { source: "github", repo: "a/moved", ref: "../../../users/x" } },
     { name: "gone", source: { source: "github", repo: "a/gone", sha: "ffff000" } },
   ];
-  const answers = { "/repos/a/good/commits/v1": "good1", "/repos/a/moved/commits/abc1234": "abc1234" };
+  const answers = { "/repos/a/good/commits/v1": "good1", "/repos/a/moved/commits/abc1234": "abc1234full", "/repos/a/moved/commits/def5678": "def5678full" };
   const gh = async (p) => {
+    assert.ok(!p.includes(".."));                                          // never asked about another address
     if (answers[p]) return { sha: answers[p] };
     if (p.startsWith("/repos/a/gone")) return null;                          // 404: the repo is gone
     throw Object.assign(new Error(`GET ${p} → 422`), { status: 422 });       // repo exists, name does not
@@ -57,8 +60,8 @@ test("copilot: a dead tag uses the recorded commit, no commit at all drops only 
   const warnings = [];
   const { resolveRef, unavailable } = await resolveExternal(plugins, { gh, log: (m) => warnings.push(m) });
   const rows = normaliseCopilot({ plugins }, { repoSha: "r", resolveRef, unavailable });
-  assert.deepEqual(rows.map((r) => [r.id, r.catalog.sourceCommit]), [["copilot-good", "good1"], ["copilot-retagged", "abc1234"]]);
-  assert.equal(warnings.length, 3);   // each bad entry is named in the run's log
+  assert.deepEqual(rows.map((r) => [r.id, r.catalog.sourceCommit]), [["copilot-good", "good1"], ["copilot-retagged", "abc1234full"], ["copilot-same-tag", "def5678full"]]);
+  assert.equal(warnings.length, 5);   // each bad entry is named in the run's log
   const down = async () => { throw Object.assign(new Error("GET x → 502"), { status: 502 }); };
   await assert.rejects(resolveExternal(plugins, { gh: down }), /502/);
 });
