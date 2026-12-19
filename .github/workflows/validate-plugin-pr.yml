@@ -580,7 +580,8 @@ jobs:
       - name: Install tools
         if: steps.touched.outputs.touched == 'yes'
         run: |
-          sudo apt-get update
+          # WHY only a warning: an unrelated package site being down must not fail this; a missing package still does.
+          sudo apt-get update || echo "::warning::a package list did not refresh"
           sudo apt-get install -y shellcheck jq
 
       - name: Shellcheck wrapper
