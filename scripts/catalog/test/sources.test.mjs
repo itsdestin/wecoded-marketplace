@@ -4,7 +4,7 @@ import docker from "./fixtures/docker-sample.json" with { type: "json" };
 import copilot from "./fixtures/copilot-marketplace-sample.json" with { type: "json" };
 import fs from "node:fs";
 import { normalise as normaliseDocker } from "../sources/docker.mjs";
-import { normalise as normaliseCopilot } from "../sources/awesome-copilot.mjs";
+import { normalise as normaliseCopilot, resolveExternal } from "../sources/awesome-copilot.mjs";
 import { normalise as normaliseRules } from "../sources/cursorrules.mjs";
 
 test("docker: slug from the map key, verified when Docker built the image, secrets/oauth/hosts → capabilities", () => {
@@ -39,6 +39,28 @@ test("copilot: in-repo plugins pin to the repo sha as git-subdir; external ones 
   assert.equal(ext.sourceRef, "https://github.com/Avyayalaya/agent-council.git");
   assert.equal(ext.catalog.sourceCommit, "cafe1234");
   assert.equal(ext.catalog.origin.tier, "community");
+});
+
+test("copilot: a dead tag uses the recorded commit, no commit at all drops only that plugin, an outage still fails", async () => {
+  const plugins = [
+    { name: "good", source: { source: "github", repo: "a/good", ref: "v1" } },
+    { name: "retagged", source: { source: "github", repo: "a/moved", ref: "v0.4.1", sha: "abc1234" } },
+    { name: "dead-tag", source: { source: "github", repo: "a/moved", ref: "v9" } },
+    { name: "gone", source: { source: "github", repo: "a/gone", sha: "ffff000" } },
+  ];
+  const answers = { "/repos/a/good/commits/v1": "good1", "/repos/a/moved/commits/abc1234": "abc1234" };
+  const gh = async (p) => {
+    if (answers[p]) return { sha: answers[p] };
+    if (p.startsWith("/repos/a/gone")) return null;                          // 404: the repo is gone
+    throw Object.assign(new Error(`GET ${p} → 422`), { status: 422 });       // repo exists, name does not
+  };
+  const warnings = [];
+  const { resolveRef, unavailable } = await resolveExternal(plugins, { gh, log: (m) => warnings.push(m) });
+  const rows = normaliseCopilot({ plugins }, { repoSha: "r", resolveRef, unavailable });
+  assert.deepEqual(rows.map((r) => [r.id, r.catalog.sourceCommit]), [["copilot-good", "good1"], ["copilot-retagged", "abc1234"]]);
+  assert.equal(warnings.length, 3);   // each bad entry is named in the run's log
+  const down = async () => { throw Object.assign(new Error("GET x → 502"), { status: 502 }); };
+  await assert.rejects(resolveExternal(plugins, { gh: down }), /502/);
 });
 
 test("cursorrules: one prompt row per .mdc, CC0, text inline", () => {

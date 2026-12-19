@@ -34,7 +34,9 @@ export const github = Object.assign(async function github(pathOrUrl) {
   if (res.status === 403 && remaining === 0) throw new RateLimited(`GitHub rate limit hit (resets ${res.headers.get("x-ratelimit-reset")})`);
   if (remaining < 200) throw new RateLimited(`GitHub rate limit nearly exhausted (${remaining} left)`);
   if (res.status === 404) return null;
-  if (!res.ok) throw new Error(`GET ${url} → ${res.status}`);
+  // WHY the status on the error: a caller may need to tell "this does not exist" (422 for an unknown
+  // commit name) from "GitHub is having trouble" (5xx), which must still fail the run.
+  if (!res.ok) throw Object.assign(new Error(`GET ${url} → ${res.status}`), { status: res.status });
   return res.json();
 }, { remaining: Infinity });
 
