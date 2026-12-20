@@ -58,6 +58,14 @@ npx wrangler d1 execute marketplace --remote --command \
      "UPDATE reports SET resolved_at=strftime('%s','now'), resolution='dismissed' WHERE id='<report_id>';"
    ```
 
+### Item reports (a skill, plugin or theme itself)
+
+The app's Report button on an item's page posts `POST /reports/item` (`{item_kind: 'plugin'|'theme', item_id, reason?}`).
+
+1. Queue: `GET /admin/item-reports` (open reports, oldest first; admin bearer token).
+2. Decide: take the item down by its own route if warranted.
+3. Clear it: `POST /admin/item-reports/<id>/resolve` with `{"resolution": "dismissed"}` or `{"resolution": "removed"}`.
+
 ### Comments (marketplace overhaul)
 
 Comments have **no** user-facing Report button in v1 and therefore no report queue, so the
