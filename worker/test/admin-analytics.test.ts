@@ -870,3 +870,22 @@ describe("since_version and by=os (Destin, 2026-12-21: only 1.3.6+)", () => {
     expect(sql).toContain("AND blob3 IN ('1.3.10','1.3.6')");
   });
 });
+
+describe("milestones by day (card #366)", () => {
+  beforeEach(async () => { await clearAuth(); mockCfSql([]); });
+  afterEach(() => { globalThis.fetch = origFetch; });
+
+  it("groups setup steps by local day when asked, like /installs", async () => {
+    const token = await seedAdmin();
+    const sql = await sqlFor(token, "/admin/analytics/milestones?daily=1&days=30");
+    expect(sql).toContain("toDate(toStartOfDay(timestamp)) AS day");
+    expect(sql).toContain("GROUP BY day, milestone");
+    expect(await sqlFor(token, "/admin/analytics/milestones?daily=1&tz_offset=-420")).toContain("toDate(toStartOfDay((timestamp - INTERVAL '420' MINUTE))) AS day");
+  });
+
+  it("daily wins over weekly", async () => {
+    const token = await seedAdmin();
+    const sql = await sqlFor(token, "/admin/analytics/milestones?daily=1&weekly=1");
+    expect(sql).not.toContain("AS week");
+  });
+});
