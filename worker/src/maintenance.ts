@@ -27,6 +27,8 @@ export async function pruneExpired(db: D1Database, now: number): Promise<void> {
     db.prepare("DELETE FROM site_journeys WHERE expires_at <= ?").bind(now),
     db.prepare("DELETE FROM site_daily WHERE day < date(?, 'unixepoch', '-89 days')").bind(now),
     db.prepare("DELETE FROM site_daily_domains WHERE day < date(?, 'unixepoch', '-89 days')").bind(now),
+    // Card #365: our download link's daily counts keep the same 90 days.
+    db.prepare("DELETE FROM site_link_downloads WHERE day < date(?, 'unixepoch', '-89 days')").bind(now),
     db.prepare("DELETE FROM site_daily_budget WHERE day < date(?, 'unixepoch', '-89 days')").bind(now),
     // WHY a day: tickets live 60 s, but used/expired rows are kept a day as the alarm and rate-limit counter.
     db.prepare("DELETE FROM game_tickets WHERE created_at < ?").bind(now - 86400),

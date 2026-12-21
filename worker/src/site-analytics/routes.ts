@@ -2,6 +2,7 @@ import { Hono, type Context } from 'hono';
 import { HTTPException } from 'hono/http-exception';
 import type { HonoEnv } from '../types';
 import { websiteAdminRoutes } from './admin';
+import { downloadLinkRoutes } from './download-link';
 import { DAY, dayOf, fail, labels, domain, counters, parseFields, validDay, campaignCode, type Downloads } from './validation';
 
 // WHY 5 (analytics deck T-1, 2026-10-31): the page still accepts up to 100 clicks
@@ -65,6 +66,7 @@ function storageError(error: unknown): never {
 }
 export const siteAnalyticsRoutes = new Hono<HonoEnv>();
 siteAnalyticsRoutes.route('/', websiteAdminRoutes);
+siteAnalyticsRoutes.route('/', downloadLinkRoutes);
 siteAnalyticsRoutes.post('/site-analytics/start', async c => {
   try {
     guard(c);
