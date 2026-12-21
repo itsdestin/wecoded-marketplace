@@ -39,7 +39,54 @@ describe("POST /app/heartbeat — new device-hash payload", () => {
     expect(writes).toHaveLength(1);
     expect(writes[0].blobs[1]).toBe("0123456789abcdef".repeat(4));
     expect(writes[0].blobs[5]).toBe("US");
-    expect(writes[0].blobs[6]).toBe("CA");
+    // Stored as ISO 3166-2 so "CA" can't be read as Canada (card #364).
+    expect(writes[0].blobs[6]).toBe("US-CA");
+  });
+
+  // Card #364: the region header is missing in production (visitor location headers are
+  // off), so region comes from Cloudflare's request data.
+  it("reads country and region from Cloudflare's request data when no header is set", async () => {
+    const req = new Request("https://test.local/app/heartbeat", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(NEW_PAYLOAD),
+      cf: { country: "DE", regionCode: "BY" },
+    } as any);
+    const res = await app.request(req, undefined, env);
+    expect(res.status).toBe(200);
+    expect(writes[0].blobs[5]).toBe("DE");
+    expect(writes[0].blobs[6]).toBe("DE-BY");
+  });
+
+  it("records the same place on setup steps", async () => {
+    const req = new Request("https://test.local/app/milestone", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ ...NEW_PAYLOAD, milestone: "first_open" }),
+      cf: { country: "US", regionCode: "AZ" },
+    } as any);
+    const res = await app.request(req, undefined, env);
+    expect(res.status).toBe(200);
+    expect(writes[0].blobs[6]).toBe("US-AZ");
+  });
+
+  it("drops a malformed region and keeps no region without a country", async () => {
+    const bad = new Request("https://test.local/app/heartbeat", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(NEW_PAYLOAD),
+      cf: { country: "US", regionCode: "C'A--" },
+    } as any);
+    await app.request(bad, undefined, env);
+    expect(writes[0].blobs[6]).toBe("");
+    const noCountry = new Request("https://test.local/app/heartbeat", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(NEW_PAYLOAD),
+      cf: { regionCode: "CA" },
+    } as any);
+    await app.request(noCountry, undefined, env);
+    expect(writes[1].blobs[6]).toBe("");
   });
 
   it("accepts legacy installId payload but does NOT write to AE (soak drop)", async () => {

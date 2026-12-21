@@ -113,8 +113,7 @@ async function handleHeartbeat(c: any) {
     return c.json({ ok: true });
   }
 
-  const country = c.req.header("CF-IPCountry") || "";
-  const region = c.req.header("CF-IPRegionCode") || "";
+  const { country, region } = requestPlace(c);
   writeAppEvent(c.env, {
     deviceIdHash: parsed.deviceIdHash,
     appVersion: parsed.appVersion,
@@ -125,6 +124,21 @@ async function handleHeartbeat(c: any) {
     team: parsed.team,
   });
   return c.json({ ok: true });
+}
+
+// Where a request came from: country and region, both read from Cloudflare's own
+// request data (never sent by the app). WHY request.cf and not the CF-IPRegionCode header
+// (card #364, Destin 2026-12-14: "its odd that i have 4 regions for only 3 new devices"):
+// that header only exists when the zone's "visitor location headers" setting is on, and it
+// is not, so every region was blank. request.cf always carries regionCode.
+// Region is stored as ISO 3166-2 ("US-CA"), so "CA" can't be mistaken for Canada.
+export function requestPlace(c: any): { country: string; region: string } {
+  const cf = (c.req.raw as { cf?: { country?: unknown; regionCode?: unknown } }).cf ?? {};
+  const clean = (v: unknown, re: RegExp) => (typeof v === "string" && re.test(v) ? v.toUpperCase() : "");
+  // [A-Za-z0-9]: Cloudflare reports Tor as "T1"; keep it as before rather than dropping it.
+  const country = clean(cf.country, /^[A-Za-z0-9]{2}$/) || clean(c.req.header("CF-IPCountry"), /^[A-Za-z0-9]{2}$/);
+  const code = clean(cf.regionCode, /^[A-Za-z0-9]{1,3}$/) || clean(c.req.header("CF-IPRegionCode"), /^[A-Za-z0-9]{1,3}$/);
+  return { country, region: country && code ? `${country}-${code}` : "" };
 }
 
 // One-time setup steps a fresh install passes (analytics deck U-2). Closed
@@ -143,8 +157,7 @@ async function handleMilestone(c: any) {
     appVersion: parsed.appVersion,
     platform: parsed.platform,
     os: parsed.os,
-    country: c.req.header("CF-IPCountry") || "",
-    region: c.req.header("CF-IPRegionCode") || "",
+    ...requestPlace(c),
     team: parsed.team,
     detail: milestone,
   });

@@ -15,8 +15,8 @@ export interface AppEventPayload {
   appVersion: string;
   platform: "desktop" | "android";
   os: string;                 // "win" | "mac" | "linux" for desktop; "" on android
-  country: string;            // ISO 2-letter from CF-IPCountry, or ""
-  region: string;             // ISO 3166-2 from CF-IPRegionCode, or ""
+  country: string;            // ISO 2-letter from Cloudflare's request.cf (header fallback), or ""
+  region: string;             // ISO 3166-2 ("US-CA") from Cloudflare's request.cf, or "" (routes.ts requestPlace)
   team?: boolean;             // the device carries the app's "team device" mark
   detail?: string;            // milestone name; "" otherwise
 }
