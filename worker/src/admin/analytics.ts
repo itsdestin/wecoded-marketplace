@@ -33,9 +33,12 @@ import {
   myDevicesClause,
   myDevicesRows,
   OS_EXPR,
+  parseVersionFloor,
   PLATFORM_EXPR,
   platformClause,
   versionClause,
+  versionListSql,
+  versionsAtLeast,
 } from "../lib/admin-filter";
 import { requireAdminAccount } from "../auth/admin";
 
@@ -65,6 +68,21 @@ function deviceFilter(c: Context<HonoEnv>): string {
 }
 
 export const adminAnalyticsRoutes = new Hono<HonoEnv>();
+
+// The `since_version=X.Y.Z` floor as an SQL list of version names, or null when no
+// (valid) floor was asked for. Costs one small extra query: which version names were
+// seen in the 90 days the store keeps (see versionsAtLeast for why).
+async function sinceVersionList(c: Context<HonoEnv>): Promise<string | null> {
+  const floor = parseVersionFloor(c.req.query("since_version"));
+  if (!floor) return null;
+  const seen = await runAnalyticsQuery<{ version: string }>(
+    c.env,
+    `SELECT blob3 AS version FROM youcoded_app_events
+     WHERE blob1 IN ('heartbeat', 'milestone') AND timestamp > NOW() - INTERVAL '90' DAY
+     GROUP BY version`
+  );
+  return versionListSql(versionsAtLeast(seen.map((r) => String(r.version)), floor));
+}
 
 // Days back that "new device" can be trusted (see /installs).
 export const NEW_DEVICE_HORIZON = 83;
@@ -366,6 +384,10 @@ adminAnalyticsRoutes.get("/admin/analytics/weekly", requireAdminAuth, async (c) 
 // - blob2 never leaves the subquery; the outer SELECT only counts devices.
 // - No version filter: row filters on blob3 would redefine first-seen
 //   (see /installs).
+// - since_version=X.Y.Z instead keeps only devices whose EVERY check-in in the
+//   store is on that release or later: new on it, not updated to it. A device
+//   that updated from an older release is left out whole, so first-seen is
+//   never redefined. (Destin, 2026-12-21: only 1.3.6+ matters.)
 // - Caveats for readers: devices whose history predates the 90-day AE
 //   retention can look new in the oldest cohorts, and young cohorts haven't
 //   had time to reach d14/d30 yet.
@@ -377,6 +399,7 @@ adminAnalyticsRoutes.get("/admin/analytics/retention", requireAdminAuth, async (
   const filter = deviceFilter(c);
   const platform = platformClause(c.req.query("platform"));
   const sinceInstallDay = "toUnixTimestamp(last_seen) - toUnixTimestamp(toStartOfDay(first_seen))";
+  const floor = await sinceVersionList(c);
   const rows = await runAnalyticsQuery<{
     cohort: string;
     devices: number;
@@ -392,12 +415,13 @@ adminAnalyticsRoutes.get("/admin/analytics/retention", requireAdminAuth, async (
             countIf(${sinceInstallDay} >= 1209600) AS d14,
             countIf(${sinceInstallDay} >= 2592000) AS d30
      FROM (
-       SELECT blob2, MIN(${local}) AS first_seen, MAX(${local}) AS last_seen
+       SELECT blob2, MIN(${local}) AS first_seen, MAX(${local}) AS last_seen${
+         floor ? `, count() AS checkins, countIf(blob3 IN ${floor}) AS on_floor` : ""}
        FROM youcoded_app_events
        WHERE blob1 = 'heartbeat' ${cutover} ${filter} ${platform}
        GROUP BY blob2
      )
-     WHERE first_seen > NOW() - INTERVAL '${weeks * 7}' DAY
+     WHERE first_seen > NOW() - INTERVAL '${weeks * 7}' DAY${floor ? " AND on_floor = checkins" : ""}
      GROUP BY cohort ORDER BY cohort`
   );
   return c.json(rows);
@@ -444,7 +468,11 @@ adminAnalyticsRoutes.get("/admin/analytics/new-by-os", requireAdminAuth, async (
 });
 
 // GET /admin/analytics/milestones?days=90 — the setup staircase (deck U-2):
-// how many devices reached each one-time step. Params: platform.
+// how many devices reached each one-time step. Params: platform, weekly, tz_offset,
+// since_version (only steps sent by that release or later; a step is sent once, by
+// the release installed at the time), by=os (adds an `os` column: Windows / Mac /
+// Linux / Android side by side, so one system's trouble can't hide in the total).
+// Still no exact `version`: the /day panel and Overview rely on that (see /day).
 adminAnalyticsRoutes.get("/admin/analytics/milestones", requireAdminAuth, async (c) => {
   await requireAdminAccount(c);
   const days = clampDays(c.req.query("days"), 90);
@@ -456,12 +484,15 @@ adminAnalyticsRoutes.get("/admin/analytics/milestones", requireAdminAuth, async 
   // counted in the owner's own time zone; UTC weeks put a Saturday-evening setup
   // in the next week's row.
   const local = localTimestampExpr(c.req.query("tz_offset"));
-  const rows = await runAnalyticsQuery<{ milestone: string; devices: number; week?: string }>(
+  const byOs = c.req.query("by") === "os";
+  const floor = await sinceVersionList(c);
+  const since = floor ? `AND blob3 IN ${floor}` : "";
+  const rows = await runAnalyticsQuery<{ milestone: string; devices: number; week?: string; os?: string }>(
     c.env,
-    `SELECT ${weekly ? `toStartOfWeek(${local}) AS week, ` : ""}blob9 AS milestone, count(DISTINCT blob2) AS devices
+    `SELECT ${weekly ? `toStartOfWeek(${local}) AS week, ` : ""}${byOs ? `${OS_EXPR} AS os, ` : ""}blob9 AS milestone, count(DISTINCT blob2) AS devices
      FROM youcoded_app_events
-     WHERE blob1 = 'milestone' AND timestamp > NOW() - INTERVAL '${days}' DAY ${filter} ${platform}
-     GROUP BY ${weekly ? "week, " : ""}milestone ORDER BY devices DESC`
+     WHERE blob1 = 'milestone' AND timestamp > NOW() - INTERVAL '${days}' DAY ${filter} ${platform} ${since}
+     GROUP BY ${weekly ? "week, " : ""}${byOs ? "os, " : ""}milestone ORDER BY devices DESC`
   );
   return c.json(rows);
 });
