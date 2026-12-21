@@ -22,7 +22,7 @@ import { saveDailyTotals } from "./admin/daily-totals";
 import { routePartykitRequest } from "partyserver";
 import { securityRoutes } from "./security/routes";
 import { isRoomCode, redeemTicket } from "./games/tickets";
-import { checkAlarms, sendAlarms } from "./security/alarms";
+import { checkAlarms, sendAlarms, sendReportAlert } from "./security/alarms";
 
 const app = new Hono<HonoEnv>();
 
@@ -206,11 +206,16 @@ export default {
     return app.fetch(req, env, ctx);
   },
   async scheduled(event: ScheduledController, env: Env): Promise<void> {
-    // WHY (security apparatus, 2026-11): the hourly trigger only runs the attack alarms
-    // (src/security/alarms.ts); the daily trigger keeps doing maintenance as before.
+    // The hourly trigger only sends alerts (src/security/alarms.ts); the daily one does maintenance.
     if (event.cron === HOURLY_ALARM_CRON) {
-      const alarms = await checkAlarms(env, Math.floor(Date.now() / 1000));
-      await sendAlarms(env, alarms);
+      const now = Math.floor(Date.now() / 1000);
+      // Neither alert may stop the other; a failure still marks the cron run failed.
+      const results = await Promise.allSettled([
+        checkAlarms(env, now).then((alarms) => sendAlarms(env, alarms)),
+        sendReportAlert(env, now),
+      ]);
+      const failed = results.find((r) => r.status === "rejected");
+      if (failed) throw failed.reason;
       return;
     }
     await pruneExpired(env.DB, Math.floor(Date.now() / 1000));

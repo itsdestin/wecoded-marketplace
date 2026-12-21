@@ -5,7 +5,7 @@
 // whole and pushes a phone alert (ntfy) when something looks like an attack, so Destin hears
 // about it in minutes instead of never.
 //
-// WHY alerts carry no detail: an ntfy channel is readable by anyone who knows its name, so an
+// WHY attack alerts carry no detail: an ntfy channel is readable by anyone who knows its name, so an
 // alert only says "look at the dashboard"; the numbers go to the server log (console.error),
 // which only the Cloudflare account can read.
 //
@@ -22,6 +22,7 @@
 export interface AlarmEnv {
   DB: D1Database;
   NTFY_TOPIC?: string;
+  CATALOG_KV?: KVNamespace | undefined;
   ADMIN_USER_IDS?: string;
   ALARM_SIGNIN_START_LIMIT?: string;
   ALARM_NEW_SESSION_LIMIT?: string;
@@ -32,8 +33,10 @@ export interface Alarm {
   key: string;
   // "high" pushes with urgent priority (sound even on quiet hours); "default" is a normal notice.
   priority: "high" | "default";
-  // Vague, public-safe wording. Never put a count, name or address here.
+  // The pushed text, public-safe: no names or addresses, and no counts for attack alarms.
   title: string;
+  // Notification heading; "YouCoded security" when unset.
+  heading?: string;
   // Full detail for the server log only.
   detail: string;
 }
@@ -122,7 +125,7 @@ export async function sendAlarms(
     try {
       const res = await fetchImpl(`https://ntfy.sh/${encodeURIComponent(env.NTFY_TOPIC)}`, {
         method: "POST",
-        headers: { Title: "YouCoded security", Priority: a.priority, Tags: "warning" },
+        headers: { Title: a.heading ?? "YouCoded security", Priority: a.priority, Tags: "warning" },
         body: a.title,
       });
       if (res.ok) sent++;
@@ -133,4 +136,27 @@ export async function sendAlarms(
     }
   }
   return sent;
+}
+
+// KV key: reports created before this time (unix seconds) have been announced.
+const REPORTS_ANNOUNCED_KEY = "report-alert:announced-before";
+
+// One push for the item reports filed since the last delivered one: a count, never what or who.
+export async function sendReportAlert(env: AlarmEnv, now: number, fetchImpl: typeof fetch = fetch): Promise<void> {
+  // Without somewhere to remember what was sent, every hour would repeat the whole queue.
+  if (!env.CATALOG_KV) return console.error("report alert skipped: no KV binding");
+  const since = Number(await env.CATALOG_KV.get(REPORTS_ANNOUNCED_KEY)) || 0;
+  // A minute behind, so a report still being written cannot land behind the mark.
+  const until = now - 60;
+  const row = await env.DB.prepare(
+    "SELECT COUNT(*) AS n FROM item_reports WHERE resolved_at IS NULL AND created_at >= ? AND created_at < ?"
+  ).bind(since, until).first<{ n: number }>();
+  if (!row?.n) return;
+
+  const title = `New marketplace reports: ${row.n}`;
+  const sent = await sendAlarms(env, [
+    { key: "item-reports", priority: "default", heading: "YouCoded reports", title, detail: title },
+  ], fetchImpl);
+  // Moved only on delivery: a failed or unconfigured send is retried next hour.
+  if (sent) await env.CATALOG_KV.put(REPORTS_ANNOUNCED_KEY, String(until));
 }
