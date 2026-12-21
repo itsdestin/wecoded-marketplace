@@ -34,14 +34,6 @@ describe("CORS — public read endpoints", () => {
     expect(res.headers.get("Access-Control-Allow-Origin")).toBe("*");
   });
 
-  it("GET /ratings/:plugin_id accepts any origin", async () => {
-    const res = await SELF.fetch("https://test.local/ratings/some-plugin", {
-      headers: { Origin: "null" },
-    });
-    expect(res.status).toBe(200);
-    expect(res.headers.get("Access-Control-Allow-Origin")).toBe("*");
-  });
-
   it("GET /comments accepts any origin, for a plugin id AND a bundle-member id", async () => {
     // Android's WebView sends `Origin: null`. A miss here is a CORS block, not
     // a 404 — the member id (two segments) is the case a single-segment matcher
@@ -80,22 +72,6 @@ describe("CORS — public read endpoints", () => {
     });
     expect(res.headers.get("Access-Control-Allow-Origin")).not.toBe("*");
   });
-
-  it("OPTIONS preflight for GET /ratings/:plugin_id from null origin succeeds", async () => {
-    const res = await SELF.fetch("https://test.local/ratings/some-plugin", {
-      method: "OPTIONS",
-      headers: {
-        Origin: "null",
-        "Access-Control-Request-Method": "GET",
-        "Access-Control-Request-Headers": "Content-Type",
-      },
-    });
-    // Hono's cors middleware returns 204 No Content for valid preflights.
-    expect(res.status).toBe(204);
-    expect(res.headers.get("Access-Control-Allow-Origin")).toBe("*");
-    const allowedMethods = res.headers.get("Access-Control-Allow-Methods") ?? "";
-    expect(allowedMethods).toContain("GET");
-  });
 });
 
 describe("CORS — strict allowlist for writes & non-public paths", () => {
@@ -127,8 +103,8 @@ describe("CORS — strict allowlist for writes & non-public paths", () => {
     expect(res.headers.get("Access-Control-Allow-Origin")).toBeNull();
   });
 
-  it("DELETE /ratings/:plugin_id stays on strict allowlist (auth-write)", async () => {
-    const res = await SELF.fetch("https://test.local/ratings/some-plugin", {
+  it("A write to a public-read path stays on the strict allowlist", async () => {
+    const res = await SELF.fetch("https://test.local/comments/some-plugin", {
       method: "OPTIONS",
       headers: {
         Origin: "null",
@@ -137,18 +113,6 @@ describe("CORS — strict allowlist for writes & non-public paths", () => {
       },
     });
     // Same path as the public GET, but DELETE method falls through to strictCors.
-    expect(res.headers.get("Access-Control-Allow-Origin")).toBeNull();
-  });
-
-  it("POST /ratings (no plugin_id segment) stays on strict allowlist", async () => {
-    const res = await SELF.fetch("https://test.local/ratings", {
-      method: "OPTIONS",
-      headers: {
-        Origin: "null",
-        "Access-Control-Request-Method": "POST",
-        "Access-Control-Request-Headers": "Authorization",
-      },
-    });
     expect(res.headers.get("Access-Control-Allow-Origin")).toBeNull();
   });
 
@@ -185,8 +149,8 @@ describe("CORS — strict allowlist for writes & non-public paths", () => {
     expect(res.headers.get("Access-Control-Allow-Methods") ?? "").toContain("PUT");
   });
 
-  it("Multi-segment /ratings/foo/bar path falls through to strict (not a public read)", async () => {
-    const res = await SELF.fetch("https://test.local/ratings/foo/bar", {
+  it("A path one segment too deep falls through to strict (not a public read)", async () => {
+    const res = await SELF.fetch("https://test.local/comments/a/b/c", {
       method: "OPTIONS",
       headers: {
         Origin: "null",

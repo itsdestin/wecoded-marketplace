@@ -52,8 +52,6 @@ reportRoutes.post("/reports/item", requireAuth, async (c) => {
 });
 
 // GET /admin/item-reports — admin queue of unresolved item reports, oldest first.
-// WHY a sibling of /admin/reports, not merged into it: that queue's rows are shaped by the ratings join, and its
-// only consumer (the README's moderation steps) reads them that way.
 reportRoutes.get("/admin/item-reports", requireAdminAuth, async (c) => {
   await requireAdminAccount(c);
   const { results } = await c.env.DB

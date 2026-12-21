@@ -5,7 +5,6 @@ import type { Env, HonoEnv } from "./types";
 import { authRoutes } from "./auth/routes";
 import { accountRoutes } from "./auth/account";
 import { installRoutes } from "./installs/routes";
-import { ratingRoutes } from "./ratings/routes";
 import { feedbackRoutes } from "./feedback/routes";
 import { catalogRoutes } from "./catalog/routes";
 import { themeRoutes } from "./themes/routes";
@@ -39,12 +38,12 @@ const ALLOWED_ORIGINS = [
 ];
 
 // CORS strategy:
-//   PUBLIC READ endpoints (GET /stats, GET /ratings/:plugin_id) accept any
+//   PUBLIC READ endpoints (GET /stats, comments, the catalog) accept any
 //   origin because the data is already public — Android's WebView loads React
 //   from `file:///android_asset/web/index.html`, which sends `Origin: null`,
 //   and that's not in (and shouldn't be in) the strict allowlist below.
-//   Allowing `*` for these specific public-read endpoints fixes the "Couldn't
-//   load reviews" error on Android without broadening write-endpoint CORS.
+//   Allowing `*` for these specific public-read endpoints lets Android
+//   read them without broadening write-endpoint CORS.
 //
 //   EVERYTHING ELSE keeps the strict origin allowlist. Writes are gated by
 //   `requireAuth` (Bearer token) regardless of CORS, but the allowlist is a
@@ -74,15 +73,9 @@ const strictCors = cors({
   credentials: false,
 });
 
-// Path matcher for public-read endpoints. Tight: GET /stats exact, GET
-// /ratings/<single-segment plugin_id>, GET /comments/<plugin_id> (one or two
-// segments). Anything else falls through to strict.
+// Which paths are public reads. Anything not listed falls through to strict.
 function isPublicReadPath(path: string): boolean {
   if (path === "/stats") return true;
-  if (path.startsWith("/ratings/")) {
-    const rest = path.slice("/ratings/".length);
-    return rest.length > 0 && !rest.includes("/");
-  }
   // /comments/<plugin_id> OR /comments/<bundle>/<member> — a bundle member's id
   // carries a slash (spec §1.4). Two segments max; Android's WebView sends
   // `Origin: null`, so a miss here is a CORS block, not just a 404.
@@ -152,7 +145,6 @@ app.get("/health", (c) => c.json({ ok: true }));
 app.route("/", authRoutes);
 app.route("/", accountRoutes);
 app.route("/", installRoutes);
-app.route("/", ratingRoutes);
 app.route("/", themeRoutes);
 app.route("/", statsRoutes);
 app.route("/", reportRoutes);

@@ -49,8 +49,7 @@ npx wrangler d1 execute marketplace --remote --command \
 
 ## Moderation workflow
 
-Star reviews and reports on them are retired. Their tables stay for account export and deletion;
-`GET /ratings/:plugin_id` and `POST /ratings` only answer app 1.2.x (an empty list, and a 410).
+Star reviews and reports on them are retired. Their tables stay for account export and deletion.
 
 ### Item reports (a skill, plugin or theme itself)
 
