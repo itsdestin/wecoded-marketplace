@@ -468,7 +468,7 @@ adminAnalyticsRoutes.get("/admin/analytics/new-by-os", requireAdminAuth, async (
 });
 
 // GET /admin/analytics/milestones?days=90 — the setup staircase (deck U-2):
-// how many devices reached each one-time step. Params: platform, weekly, tz_offset,
+// how many devices reached each one-time step. Params: platform, weekly, daily, tz_offset,
 // since_version (only steps sent by that release or later; a step is sent once, by
 // the release installed at the time), by=os (adds an `os` column: Windows / Mac /
 // Linux / Android side by side, so one system's trouble can't hide in the total).
@@ -479,7 +479,10 @@ adminAnalyticsRoutes.get("/admin/analytics/milestones", requireAdminAuth, async 
   const filter = deviceFilter(c);
   const platform = platformClause(c.req.query("platform"));
   // weekly=1 adds a week column (Sunday starts, like /weekly) for the Overview's journey table.
-  const weekly = c.req.query("weekly") === "1";
+  // daily=1 adds a day column instead (same day shape as /installs), for the Overview's daily
+  // check of new devices vs first opens vs download clicks (card #366). Wins over weekly.
+  const daily = c.req.query("daily") === "1";
+  const weekly = !daily && c.req.query("weekly") === "1";
   // WHY tz_offset: the Overview lines these weeks up with new devices, which are
   // counted in the owner's own time zone; UTC weeks put a Saturday-evening setup
   // in the next week's row.
@@ -487,12 +490,12 @@ adminAnalyticsRoutes.get("/admin/analytics/milestones", requireAdminAuth, async 
   const byOs = c.req.query("by") === "os";
   const floor = await sinceVersionList(c);
   const since = floor ? `AND blob3 IN ${floor}` : "";
-  const rows = await runAnalyticsQuery<{ milestone: string; devices: number; week?: string; os?: string }>(
+  const rows = await runAnalyticsQuery<{ milestone: string; devices: number; week?: string; day?: string; os?: string }>(
     c.env,
-    `SELECT ${weekly ? `toStartOfWeek(${local}) AS week, ` : ""}${byOs ? `${OS_EXPR} AS os, ` : ""}blob9 AS milestone, count(DISTINCT blob2) AS devices
+    `SELECT ${daily ? `toDate(toStartOfDay(${local})) AS day, ` : ""}${weekly ? `toStartOfWeek(${local}) AS week, ` : ""}${byOs ? `${OS_EXPR} AS os, ` : ""}blob9 AS milestone, count(DISTINCT blob2) AS devices
      FROM youcoded_app_events
      WHERE blob1 = 'milestone' AND timestamp > NOW() - INTERVAL '${days}' DAY ${filter} ${platform} ${since}
-     GROUP BY ${weekly ? "week, " : ""}${byOs ? "os, " : ""}milestone ORDER BY devices DESC`
+     GROUP BY ${daily ? "day, " : ""}${weekly ? "week, " : ""}${byOs ? "os, " : ""}milestone ORDER BY devices DESC`
   );
   return c.json(rows);
 });
