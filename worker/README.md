@@ -56,7 +56,7 @@ Star reviews and reports on them are retired. Their tables stay for account expo
 
 The app's Report button on an item's page posts `POST /reports/item` (`{item_kind: 'plugin'|'theme', item_id, reason?}`).
 
-1. Queue: `GET /admin/item-reports` (open reports, oldest first; admin bearer token).
+1. Queue: `GET /admin/item-reports` (open reports, oldest first; admin bearer token or `X-GitHub-PAT`). New ones are pushed hourly on the alarm channel.
 2. Decide: take the item down by its own route if warranted.
 3. Clear it: `POST /admin/item-reports/<id>/resolve` with `{"resolution": "dismissed"}` or `{"resolution": "removed"}`.
 
