@@ -135,7 +135,8 @@ async function handleHeartbeat(c: any) {
 export function requestPlace(c: any): { country: string; region: string } {
   const cf = (c.req.raw as { cf?: { country?: unknown; regionCode?: unknown } }).cf ?? {};
   const clean = (v: unknown, re: RegExp) => (typeof v === "string" && re.test(v) ? v.toUpperCase() : "");
-  const country = clean(cf.country, /^[A-Za-z]{2}$/) || clean(c.req.header("CF-IPCountry"), /^[A-Za-z]{2}$/);
+  // [A-Za-z0-9]: Cloudflare reports Tor as "T1"; keep it as before rather than dropping it.
+  const country = clean(cf.country, /^[A-Za-z0-9]{2}$/) || clean(c.req.header("CF-IPCountry"), /^[A-Za-z0-9]{2}$/);
   const code = clean(cf.regionCode, /^[A-Za-z0-9]{1,3}$/) || clean(c.req.header("CF-IPRegionCode"), /^[A-Za-z0-9]{1,3}$/);
   return { country, region: country && code ? `${country}-${code}` : "" };
 }
