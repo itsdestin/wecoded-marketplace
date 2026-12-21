@@ -172,11 +172,14 @@ describe("POST /app/heartbeat, /app/milestone and /app/opt-out — one-time mess
     expect((await post("/app/milestone", { ...NEW_PAYLOAD, milestone: "setup_failed_node" })).status).toBe(200);
     expect(writes[0].blobs[0]).toBe("milestone");
     expect(writes[0].blobs[8]).toBe("setup_failed_node");
-    for (const bad of ["", "hello world", "setup_failed_/home/me", "first_open; DROP"]) {
+    for (const good of ["setup_signin", "setup_chose_openrouter", "setup_ready", "setup_failed_claudetimeout"]) {
+      expect((await post("/app/milestone", { ...NEW_PAYLOAD, milestone: good })).status).toBe(200);
+    }
+    for (const bad of ["", "hello world", "setup_failed_/home/me", "first_open; DROP", "setup_chose_", "setup_chose_Open Router", "setup_readyx"]) {
       expect((await post("/app/milestone", { ...NEW_PAYLOAD, milestone: bad })).status).toBe(400);
     }
     expect((await post("/app/milestone", { ...LEGACY_PAYLOAD, milestone: "first_open" })).status).toBe(400);
-    expect(writes).toHaveLength(1);
+    expect(writes).toHaveLength(5); // the first known name above plus the four setup steps
   });
 
   it("an opt-out notice is stored without any device hash, and one carrying a hash is refused", async () => {
