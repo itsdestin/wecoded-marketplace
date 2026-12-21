@@ -1,5 +1,6 @@
 import { env, SELF } from "cloudflare:test";
-import { describe, it, expect, beforeEach } from "vitest";
+import { describe, it, expect, beforeEach, vi } from "vitest";
+import { app } from "../src/index";
 import { createTestAccount, issueTestSession } from "./helpers";
 
 // A rating target ("bad actor"). Its user_id is an opaque account id used only
@@ -198,6 +199,18 @@ describe("admin item-report queue", () => {
     expect(res.status).toBe(200);
     const body = await res.json<{ reports: Array<{ id: string }> }>();
     expect(body.reports.map((r) => r.id)).toEqual(["open1"]);
+  });
+
+  it("accepts the GitHub token the other admin tools use, and still refuses a non-admin's", async () => {
+    await createTestAccount({ githubId: "424242", login: "admin" });
+    await createTestAccount({ githubId: "1", login: "u" });
+    const list = async (pat: string, githubId: number) => {
+      vi.stubGlobal("fetch", async () => new Response(JSON.stringify({ id: githubId })));
+      return (await app.request("/admin/item-reports", { headers: { "X-GitHub-PAT": pat } }, env)).status;
+    };
+    expect(await list("ghp_admin", 424242)).toBe(200);
+    expect(await list("ghp_other", 1)).toBe(403);
+    vi.unstubAllGlobals();
   });
 
   it("resolves a report as dismissed or removed, and 404s one already resolved", async () => {

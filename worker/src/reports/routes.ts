@@ -6,6 +6,7 @@ import { randomToken } from "../lib/crypto";
 import { checkRateLimit } from "../lib/rate-limit";
 import { parseJsonBody } from "../lib/parse-json";
 import { requireAdminAccount } from "../auth/admin";
+import { requireAdminAuth } from "../auth/admin-middleware";
 
 export const reportRoutes = new Hono<HonoEnv>();
 
@@ -79,7 +80,7 @@ reportRoutes.post("/reports/item", requireAuth, async (c) => {
 // GET /admin/item-reports — admin queue of unresolved item reports, oldest first.
 // WHY a sibling of /admin/reports, not merged into it: that queue's rows are shaped by the ratings join, and its
 // only consumer (the README's moderation steps) reads them that way.
-reportRoutes.get("/admin/item-reports", requireAuth, async (c) => {
+reportRoutes.get("/admin/item-reports", requireAdminAuth, async (c) => {
   await requireAdminAccount(c);
   const { results } = await c.env.DB
     .prepare("SELECT * FROM item_reports WHERE resolved_at IS NULL ORDER BY created_at ASC")
@@ -89,7 +90,7 @@ reportRoutes.get("/admin/item-reports", requireAuth, async (c) => {
 
 // POST /admin/item-reports/:id/resolve — body {resolution: 'dismissed' | 'removed'}. Taking an item down is its
 // own step (catalog/theme routes); this only clears the report from the queue with what was decided.
-reportRoutes.post("/admin/item-reports/:id/resolve", requireAuth, async (c) => {
+reportRoutes.post("/admin/item-reports/:id/resolve", requireAdminAuth, async (c) => {
   await requireAdminAccount(c);
   const body = await parseJsonBody<{ resolution?: string }>(c);
   if (body.resolution !== "dismissed" && body.resolution !== "removed") throw badRequest("unknown resolution");
@@ -103,7 +104,7 @@ reportRoutes.post("/admin/item-reports/:id/resolve", requireAuth, async (c) => {
 
 // DELETE /admin/ratings/:user_id/:plugin_id — admin hides a rating and resolves
 // any open reports against it in a single step
-reportRoutes.delete("/admin/ratings/:user_id/:plugin_id", requireAuth, async (c) => {
+reportRoutes.delete("/admin/ratings/:user_id/:plugin_id", requireAdminAuth, async (c) => {
   await requireAdminAccount(c);
   // Account ids are opaque acct_<hex> (no special chars), but older admin
   // tooling URL-encoded this segment — keep decoding; it's a no-op for acct_ ids.
@@ -130,7 +131,7 @@ reportRoutes.delete("/admin/ratings/:user_id/:plugin_id", requireAuth, async (c)
 });
 
 // GET /admin/reports — admin queue of unresolved reports with rating context
-reportRoutes.get("/admin/reports", requireAuth, async (c) => {
+reportRoutes.get("/admin/reports", requireAdminAuth, async (c) => {
   await requireAdminAccount(c);
   const { results } = await c.env.DB
     .prepare(
