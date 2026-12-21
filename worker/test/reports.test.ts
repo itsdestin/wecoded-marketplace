@@ -1,5 +1,5 @@
 import { env, SELF } from "cloudflare:test";
-import { describe, it, expect } from "vitest";
+import { describe, it, expect, beforeEach } from "vitest";
 import { createTestAccount, issueTestSession } from "./helpers";
 
 // Reports against a marketplace item (plugin or theme), not a review — Apple requires a way to report content
