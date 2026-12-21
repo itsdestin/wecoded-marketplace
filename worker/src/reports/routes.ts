@@ -104,7 +104,7 @@ reportRoutes.post("/admin/item-reports/:id/resolve", requireAdminAuth, async (c)
 
 // DELETE /admin/ratings/:user_id/:plugin_id — admin hides a rating and resolves
 // any open reports against it in a single step
-reportRoutes.delete("/admin/ratings/:user_id/:plugin_id", requireAdminAuth, async (c) => {
+reportRoutes.delete("/admin/ratings/:user_id/:plugin_id", requireAuth, async (c) => {
   await requireAdminAccount(c);
   // Account ids are opaque acct_<hex> (no special chars), but older admin
   // tooling URL-encoded this segment — keep decoding; it's a no-op for acct_ ids.
@@ -131,7 +131,7 @@ reportRoutes.delete("/admin/ratings/:user_id/:plugin_id", requireAdminAuth, asyn
 });
 
 // GET /admin/reports — admin queue of unresolved reports with rating context
-reportRoutes.get("/admin/reports", requireAdminAuth, async (c) => {
+reportRoutes.get("/admin/reports", requireAuth, async (c) => {
   await requireAdminAccount(c);
   const { results } = await c.env.DB
     .prepare(

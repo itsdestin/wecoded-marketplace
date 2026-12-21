@@ -140,32 +140,22 @@ export async function sendAlarms(
 
 // KV key: reports created before this time (unix seconds) have been announced.
 const REPORTS_ANNOUNCED_KEY = "report-alert:announced-before";
-const REPORT_LINES = 30; // ntfy turns a body over 4 KB into an attachment
-// item_id is whatever a signed-in caller sent, so only id-shaped values go into the push.
-const PUSHABLE_ID = /^(?=.{1,100}$)[\w.@-]+(\/[\w.@-]+)*$/;
 
-// One push for the item reports filed since the last delivered one. Never the reporter or their reason.
+// One push for the item reports filed since the last delivered one: a count, never what or who.
 export async function sendReportAlert(env: AlarmEnv, now: number, fetchImpl: typeof fetch = fetch): Promise<void> {
   // Without somewhere to remember what was sent, every hour would repeat the whole queue.
   if (!env.CATALOG_KV) return console.error("report alert skipped: no KV binding");
   const since = Number(await env.CATALOG_KV.get(REPORTS_ANNOUNCED_KEY)) || 0;
   // A minute behind, so a report still being written cannot land behind the mark.
   const until = now - 60;
-  const { results } = await env.DB.prepare(
-    `SELECT item_kind, item_id, COUNT(*) AS n FROM item_reports
-      WHERE resolved_at IS NULL AND created_at >= ? AND created_at < ?
-      GROUP BY item_kind, item_id ORDER BY MIN(created_at)`
-  ).bind(since, until).all<{ item_kind: string; item_id: string; n: number }>();
-  if (!results.length) return;
+  const row = await env.DB.prepare(
+    "SELECT COUNT(*) AS n FROM item_reports WHERE resolved_at IS NULL AND created_at >= ? AND created_at < ?"
+  ).bind(since, until).first<{ n: number }>();
+  if (!row?.n) return;
 
-  const total = results.reduce((sum, r) => sum + r.n, 0);
-  const lines = results.slice(0, REPORT_LINES).map((r) =>
-    `${r.item_kind} ${PUSHABLE_ID.test(r.item_id) ? r.item_id : "(unusual id, see the queue)"}${r.n > 1 ? ` x${r.n}` : ""}`);
-  if (results.length > REPORT_LINES) lines.push(`and ${results.length - REPORT_LINES} more items`);
-  const text = [`New marketplace reports: ${total}`, ...lines].join("\n");
-
+  const title = `New marketplace reports: ${row.n}`;
   const sent = await sendAlarms(env, [
-    { key: "item-reports", priority: "default", heading: "YouCoded reports", title: text, detail: text },
+    { key: "item-reports", priority: "default", heading: "YouCoded reports", title, detail: title },
   ], fetchImpl);
   // Moved only on delivery: a failed or unconfigured send is retried next hour.
   if (sent) await env.CATALOG_KV.put(REPORTS_ANNOUNCED_KEY, String(until));

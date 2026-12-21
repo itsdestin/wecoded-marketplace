@@ -29,32 +29,24 @@ const alarmEnv = () => ({ DB: env.DB, CATALOG_KV: env.CATALOG_KV, NTFY_TOPIC: "t
 afterEach(() => vi.unstubAllGlobals());
 
 describe("item report alert", () => {
-  it("sends one message naming the items, never the reporter or reason, and only once", async () => {
+  it("sends one message with only the count of open reports, and only once", async () => {
     const reporter = await report("foo", NOW - 500, { reason: "secret words" });
-    await report("foo", NOW - 400);
-    await report("bundle/skill", NOW - 300);
+    await report("bar", NOW - 300);
     await report("done", NOW - 300, { resolved: true });
-    await report("visit https://bad.example now", NOW - 200);
     const out = ntfy();
     await sendReportAlert(alarmEnv(), NOW, out.fetch);
     await sendReportAlert(alarmEnv(), NOW + 3600, out.fetch);
     expect(out.bodies).toHaveLength(1);
-    const body = out.bodies[0]!;
-    expect(body).toContain("4");
-    expect(body).toContain("plugin foo x2");
-    expect(body).toContain("plugin bundle/skill");
-    for (const hidden of ["done", "secret words", reporter, "bad.example"]) expect(body).not.toContain(hidden);
+    expect(out.bodies[0]).toContain("2");
+    for (const hidden of ["foo", "secret words", reporter]) expect(out.bodies[0]).not.toContain(hidden);
   });
 
-  it("keeps reports for the next run when a send fails, and picks up ones too new for this run", async () => {
+  it("keeps reports for a later run when a send fails", async () => {
     await report("early", NOW - 500);
-    await report("just-now", NOW - 5);
     await sendReportAlert(alarmEnv(), NOW, ntfy(500).fetch);
-    const first = ntfy();
-    // Several hours late: nothing is dropped.
-    await sendReportAlert(alarmEnv(), NOW + 9000, first.fetch);
-    expect(first.bodies[0]).toContain("early");
-    expect(first.bodies[0]).toContain("just-now");
+    const late = ntfy();
+    await sendReportAlert(alarmEnv(), NOW + 9000, late.fetch);
+    expect(late.bodies).toHaveLength(1);
   });
 
   it("announces a report held back for being too new in the following run", async () => {
@@ -63,18 +55,7 @@ describe("item report alert", () => {
     const out = ntfy();
     await sendReportAlert(alarmEnv(), NOW, out.fetch);
     await sendReportAlert(alarmEnv(), NOW + 3600, out.fetch);
-    expect(out.bodies[0]).not.toContain("just-now");
-    expect(out.bodies[1]).toContain("just-now");
-    expect(out.bodies[1]).not.toContain("early");
-  });
-
-  it("caps a flood to one short message", async () => {
-    for (let i = 0; i < 40; i++) await report(`item-${i}`, NOW - 500);
-    const out = ntfy();
-    await sendReportAlert(alarmEnv(), NOW, out.fetch);
-    expect(out.bodies).toHaveLength(1);
-    expect(out.bodies[0]).toContain("10 more");
-    expect(out.bodies[0]!.length).toBeLessThan(4096);
+    expect(out.bodies.map((b) => /\d+/.exec(b)?.[0])).toEqual(["1", "1"]);
   });
 
   it.each([
