@@ -143,7 +143,9 @@ export function requestPlace(c: any): { country: string; region: string } {
 
 // One-time setup steps a fresh install passes (analytics deck U-2). Closed
 // names only: the app never sends free text, and neither may anyone else.
-const MILESTONE_RE = /^(first_open|setup_done|first_message|setup_failed_[a-z]{1,24})$/;
+// Card #374 added setup_signin (reached sign-in), setup_chose_<way> (which way in) and setup_ready (a first chat
+// opened), so the owner can see where new people stop before a first message. The app keeps the same list.
+const MILESTONE_RE = /^(first_open|setup_signin|setup_done|setup_ready|first_message|setup_chose_[a-z]{1,24}|setup_failed_[a-z]{1,24})$/;
 
 async function handleMilestone(c: any) {
   if (!(await allowAppEvent(c, "milestone"))) throw tooMany("too many requests");
