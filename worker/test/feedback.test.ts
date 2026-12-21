@@ -116,7 +116,7 @@ describe("POST /comments + GET /comments/:plugin_id", () => {
 
   // NOTE: there is deliberately no "classifier flags it" route test. `[env.test]`
   // omits the AI binding and it cannot be stubbed (test/setup.ts explains, with
-  // the probe result) — `classifyReview` always fail-opens here, so the route's
+  // the probe result) — `classifyText` always fail-opens here, so the route's
   // hidden=1 branch is unreachable under vitest. The verdict logic is covered
   // directly in `moderation.test.ts`; the reader-facing half — a hidden
   // row is never listed — is covered by the next test.

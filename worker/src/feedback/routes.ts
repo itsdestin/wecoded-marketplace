@@ -1,7 +1,6 @@
-// Marketplace feedback — thumbs + comments (spec §1.7). Shapes follow
-// ratings/routes.ts: authed writes gate on a prior install (thumbs) and run
-// the llama-guard classifier (comments); the public read mirrors
-// GET /ratings/:plugin_id (IP rate limit, LIMIT 50, hidden rows excluded).
+// Marketplace feedback — thumbs + comments (spec §1.7). Authed writes gate on a prior
+// install (thumbs) and run the llama-guard classifier (comments); the public comment
+// read is IP rate limited, LIMIT 50, hidden rows excluded.
 //
 // ONE router for every route in this feature. A second router is easy to write
 // and easy to forget to app.route() — the failure is silent: tests green, routes
@@ -16,7 +15,7 @@ import { validateId, requireCatalogId } from "../lib/validate";
 import { parseJsonBody } from "../lib/parse-json";
 import { checkRateLimit } from "../lib/rate-limit";
 import { hasInstall } from "../db";
-import { classifyReview } from "../ratings/moderation";
+import { classifyText } from "./moderation";
 import { randomToken } from "../lib/crypto";
 import { parseVote, validateCommentText } from "./validate";
 
@@ -49,7 +48,7 @@ async function voteTotals(c: Context<HonoEnv>, pluginId: string): Promise<{ thum
 
 // POST /thumbs { plugin_id, value: "up" | "down" | null }
 //   → { ok, vote, thumbs_up, thumbs_down }
-// One vote per (user, plugin); null clears it. Install-gated like ratings.
+// One vote per (user, plugin); null clears it. Install-gated.
 // Honest about what that buys: it stops a drive-by, not a determined actor —
 // POST /installs takes any string as a plugin_id with no existence or provenance
 // check, so anyone can record a fake install and then vote. Plan 2's
@@ -94,7 +93,7 @@ feedbackRoutes.post("/thumbs", requireAuth, async (c) => {
 
 // POST /comments { plugin_id, text } → { ok, id, hidden }
 // Sign-in only — no install gate: asking "does this work offline?" BEFORE
-// installing is the point. Same classifier as reviews; flagged text is stored
+// installing is the point. Flagged text is stored
 // hidden so the admin queue (GET /admin/comments) can look at it.
 feedbackRoutes.post("/comments", requireAuth, async (c) => {
   const userId = c.get("userId");
@@ -107,7 +106,7 @@ feedbackRoutes.post("/comments", requireAuth, async (c) => {
   try { text = validateCommentText(body.text); }
   catch (e) { throw badRequest((e as Error).message); }
 
-  const verdict = await classifyReview(c.env.AI, text);
+  const verdict = await classifyText(c.env.AI, text);
   const hidden = verdict.safe ? 0 : 1;
   const id = randomToken(16);
   await c.env.DB
@@ -119,7 +118,7 @@ feedbackRoutes.post("/comments", requireAuth, async (c) => {
 
 // GET /comments/<id> → { comments, total } — public, newest first, LIMIT 50,
 // hidden excluded; `total` is the full visible count so the app can say when
-// the page is a cut. Wire names match GET /ratings (user_login / user_avatar_url) because
+// the page is a cut. Wire names are user_login / user_avatar_url because
 // the app's CommentList already reads them.
 //
 // TWO routes, one handler: a bundle member's id is `<bundle>/<name>` (spec §1.4),
@@ -195,7 +194,6 @@ feedbackRoutes.get("/thumbs/:plugin_id", requireAuth, (c) => myVote(c, c.req.par
 // ── Moderation ────────────────────────────────────────────────────────────
 // There is no Report button in v1 and no report queue behind it, so the queue IS
 // the recent-comments list: an admin reads it and hides what does not belong.
-// Same gate and same `hidden` flag as DELETE /admin/ratings/:user_id/:plugin_id.
 // No UI: these are curl-from-a-terminal routes, called with an admin session
 // token. Not public read paths, so they need no CORS entry.
 feedbackRoutes.get("/admin/comments", requireAuth, async (c) => {

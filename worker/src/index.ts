@@ -27,7 +27,7 @@ import { checkAlarms, sendAlarms } from "./security/alarms";
 const app = new Hono<HonoEnv>();
 
 // Allowlist of origins permitted to call the worker for AUTHENTICATED routes
-// (writes — installs, ratings POST/DELETE, theme likes, reports, admin).
+// (writes — installs, theme likes, reports, admin).
 // Keep this tight — these are the only surfaces that should legitimately make
 // authenticated calls to the marketplace API.
 const ALLOWED_ORIGINS = [
