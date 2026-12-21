@@ -21,6 +21,9 @@ export function installerPlatform(to: string | undefined): Platform | null {
   if (!to) return null;
   try {
     const url = new URL(to);
+    // WHY href === to: only an address already in its exact, normal form is accepted, so what was checked is exactly
+    // what the browser is sent to. Parsing quietly drops tabs and line breaks, which would then break the redirect.
+    if (url.href !== to) return null;
     if (url.origin !== 'https://github.com' || url.username || url.password || url.search || url.hash) return null;
     const m = /^\/itsdestin\/youcoded\/releases\/download\/[A-Za-z0-9._-]{1,64}\/[A-Za-z0-9._-]{1,160}\.(exe|dmg|AppImage|deb|rpm|pacman|apk)$/.exec(url.pathname);
     if (!m) return null;

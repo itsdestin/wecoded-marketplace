@@ -24,7 +24,7 @@ describe("our download link", () => {
   });
 
   it("never sends anyone off our releases: any other address goes to the releases page, uncounted", async () => {
-    for (const bad of ["https://evil.example/x.exe", "https://github.com/someone/else/releases/download/v1/x.exe", `${FILE}?x=1`, "javascript:alert(1)", ""]) {
+    for (const bad of ["https://evil.example/x.exe", "https://github.com/someone/else/releases/download/v1/x.exe", `${FILE}?x=1`, FILE.replace(".exe", "\n.exe"), FILE.replace("/v1", "/x/../v1"), "javascript:alert(1)", ""]) {
       const res = await dl(`to=${encodeURIComponent(bad)}`);
       expect(res.headers.get("Location")).toBe(RELEASES_PAGE);
     }
