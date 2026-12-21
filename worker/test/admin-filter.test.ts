@@ -219,7 +219,7 @@ describe("since_version helpers", () => {
 
   it("turns an empty set into a list that matches nothing", async () => {
     const { versionListSql } = await import("../src/lib/admin-filter");
-    expect(versionListSql([])).toBe("('')");
+    expect(versionListSql([])).toBe("('0.0.0-none')");
     expect(versionListSql(["1.3.6", "1.3.7"])).toBe("('1.3.6','1.3.7')");
   });
 });

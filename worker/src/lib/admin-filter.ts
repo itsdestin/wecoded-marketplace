@@ -246,6 +246,8 @@ export function versionsAtLeast(names: readonly string[], floor: [number, number
 
 // SQL list for an already-filtered set of names. An empty set becomes a list that
 // matches no real version, so "nothing from 1.3.6 on yet" reads as zero, not as "all".
+// WHY not ('') (review, 2026-12-21): a row with a blank version would match that.
+export const NO_VERSION = "0.0.0-none";
 export function versionListSql(names: readonly string[]): string {
-  return names.length ? `(${names.map((n) => `'${n}'`).join(",")})` : "('')";
+  return names.length ? `(${names.map((n) => `'${n}'`).join(",")})` : `('${NO_VERSION}')`;
 }

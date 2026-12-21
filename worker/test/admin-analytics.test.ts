@@ -856,4 +856,17 @@ describe("since_version and by=os (Destin, 2026-12-21: only 1.3.6+)", () => {
     expect(withoutCleanup(sql)).not.toContain("blob3 IN");
     expect((globalThis.fetch as any).mock.calls.length).toBe(1);
   });
+
+  it("counts nothing when no release at or above the floor exists yet", async () => {
+    const token = await seedAdmin();
+    const sql = await sqlFor(token, "/admin/analytics/milestones?since_version=9.0.0");
+    expect(sql).toContain("AND blob3 IN ('0.0.0-none')");
+  });
+
+  it("combines the floor with by=os and weekly", async () => {
+    const token = await seedAdmin();
+    const sql = await sqlFor(token, "/admin/analytics/milestones?since_version=1.3.6&by=os&weekly=1");
+    expect(sql).toContain("GROUP BY week, os, milestone");
+    expect(sql).toContain("AND blob3 IN ('1.3.10','1.3.6')");
+  });
 });
