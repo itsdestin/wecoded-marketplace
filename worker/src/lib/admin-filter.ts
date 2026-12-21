@@ -211,3 +211,41 @@ export function versionClause(raw: string | undefined): string {
   if (raw === undefined || !/^[0-9A-Za-z.+-]{1,64}$/.test(raw)) return "";
   return `AND blob3 = '${raw}'`;
 }
+
+// ── "From this version on" (since_version) ──
+// WHY (Destin, 2026-12-21: "idc about 1.3.4 or 1.3.5 issues. only 1.3.6+"): the setup
+// and came-back cards should count only apps from a given release onward, because
+// older releases under-recorded setup. Analytics Engine can't compare versions as
+// numbers ("1.3.10" sorts before "1.3.6" as text), so the route first asks which
+// version names exist, picks the ones at or above the floor here, and filters on
+// that exact list.
+
+// The floor itself: plain X.Y.Z only. Anything else means "no floor".
+export function parseVersionFloor(raw: string | undefined): [number, number, number] | null {
+  const m = /^(\d{1,4})\.(\d{1,4})\.(\d{1,4})$/.exec(raw ?? "");
+  return m ? [Number(m[1]), Number(m[2]), Number(m[3])] : null;
+}
+
+// The version names at or above the floor. A prerelease (1.3.6-beta.2) sits below
+// its release, so only later cores' prereleases count — betas are testers, not the
+// newcomers these cards are about. Names failing versionClause's charset are dropped,
+// so nothing unsafe reaches the SQL text.
+export function versionsAtLeast(names: readonly string[], floor: [number, number, number]): string[] {
+  const out: string[] = [];
+  for (const name of names) {
+    if (!/^[0-9A-Za-z.+-]{1,64}$/.test(name)) continue;
+    const m = /^(\d+)\.(\d+)\.(\d+)(-[0-9A-Za-z.-]+)?(\+[0-9A-Za-z.-]+)?$/.exec(name);
+    if (!m) continue;
+    const core = [Number(m[1]), Number(m[2]), Number(m[3])];
+    let cmp = 0;
+    for (let i = 0; i < 3 && cmp === 0; i++) cmp = (core[i] ?? 0) - floor[i]!;
+    if (cmp > 0 || (cmp === 0 && !m[4])) out.push(name);
+  }
+  return out.sort();
+}
+
+// SQL list for an already-filtered set of names. An empty set becomes a list that
+// matches no real version, so "nothing from 1.3.6 on yet" reads as zero, not as "all".
+export function versionListSql(names: readonly string[]): string {
+  return names.length ? `(${names.map((n) => `'${n}'`).join(",")})` : "('')";
+}

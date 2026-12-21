@@ -811,3 +811,49 @@ describe("GET /admin/analytics/day", () => {
     for (const sql of allSql()) expectNoRowFilters(sql);
   });
 });
+
+describe("since_version and by=os (Destin, 2026-12-21: only 1.3.6+)", () => {
+  // Answers the "which versions exist" question with a list; every other query with [].
+  function mockVersionsThenRows() {
+    globalThis.fetch = vi.fn(async (_url: string, init: any) => {
+      const sql = String(init?.body ?? "");
+      const data = sql.includes("SELECT blob3 AS version")
+        ? [{ version: "1.3.4" }, { version: "1.3.5" }, { version: "1.3.6" }, { version: "1.3.10" }, { version: "1.3.6-beta.1" }]
+        : [];
+      return new Response(JSON.stringify({ meta: [], data }), { status: 200, headers: { "Content-Type": "application/json" } });
+    }) as any;
+  }
+  beforeEach(async () => { await clearAuth(); mockVersionsThenRows(); });
+  afterEach(() => { globalThis.fetch = origFetch; });
+
+  it("counts setup steps only from releases at or above the floor", async () => {
+    const token = await seedAdmin();
+    const sql = await sqlFor(token, "/admin/analytics/milestones?since_version=1.3.6");
+    expect(sql).toContain("AND blob3 IN ('1.3.10','1.3.6')");
+    expect(sql).toContain("blob1 = 'milestone'");
+  });
+
+  it("splits setup steps by system when asked", async () => {
+    const token = await seedAdmin();
+    const sql = await sqlFor(token, "/admin/analytics/milestones?by=os");
+    expect(sql).toContain("if(blob4 = 'android' OR blob5 = '', 'android', blob5) AS os");
+    expect(sql).toContain("GROUP BY os, milestone");
+  });
+
+  it("keeps only devices new on the floor release in retention", async () => {
+    const token = await seedAdmin();
+    const sql = await sqlFor(token, "/admin/analytics/retention?since_version=1.3.6");
+    expect(sql).toContain("count() AS checkins, countIf(blob3 IN ('1.3.10','1.3.6')) AS on_floor");
+    expect(sql).toContain("AND on_floor = checkins");
+    // Privacy: blob2 still only inside the per-device subquery.
+    expect(sql.slice(0, sql.indexOf("FROM ("))).not.toContain("blob2");
+  });
+
+  it("ignores a malformed floor and asks no extra question", async () => {
+    const token = await seedAdmin();
+    const sql = await sqlFor(token, `/admin/analytics/milestones?since_version=${encodeURIComponent("1.3.6';DROP")}`);
+    expect(sql).not.toContain("DROP");
+    expect(withoutCleanup(sql)).not.toContain("blob3 IN");
+    expect((globalThis.fetch as any).mock.calls.length).toBe(1);
+  });
+});

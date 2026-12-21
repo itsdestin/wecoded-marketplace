@@ -203,3 +203,23 @@ describe("myDevicesRows", () => {
     expect(myDevicesRows({ KNOWN_DEV_DEVICES: "b".repeat(64) } as any)).toBe(`(blob8 = 'team' OR blob2 IN ('${"b".repeat(64)}'))`);
   });
 });
+
+describe("since_version helpers", () => {
+  it("accepts only a plain X.Y.Z floor", async () => {
+    const { parseVersionFloor } = await import("../src/lib/admin-filter");
+    expect(parseVersionFloor("1.3.6")).toEqual([1, 3, 6]);
+    for (const bad of [undefined, "", "1.3", "1.3.6-beta", "1.3.6'", "x.y.z"]) expect(parseVersionFloor(bad)).toBeNull();
+  });
+
+  it("keeps releases at or above the floor, compared as numbers", async () => {
+    const { versionsAtLeast } = await import("../src/lib/admin-filter");
+    const seen = ["1.3.4", "1.3.5", "1.3.6", "1.3.10", "1.4.0", "1.3.6-beta.2", "1.3.7-beta.1", "2.0.0+abc", "1.3.6';DROP", "junk", "0.9.9"];
+    expect(versionsAtLeast(seen, [1, 3, 6])).toEqual(["1.3.10", "1.3.6", "1.3.7-beta.1", "1.4.0", "2.0.0+abc"]);
+  });
+
+  it("turns an empty set into a list that matches nothing", async () => {
+    const { versionListSql } = await import("../src/lib/admin-filter");
+    expect(versionListSql([])).toBe("('')");
+    expect(versionListSql(["1.3.6", "1.3.7"])).toBe("('1.3.6','1.3.7')");
+  });
+});
