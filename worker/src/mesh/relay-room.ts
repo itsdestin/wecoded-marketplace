@@ -25,7 +25,7 @@ import {
   RATE_MAX_MESSAGES, RATE_WINDOW_MS, REGISTER_MAX_BYTES, ROOM_HEX, SESSION_HEX, SET_CAP_BYTES,
   CLOSE_MEET_ENDED, CLOSE_MEET_REFUSED, MEET_HEX, MEET_JOIN_DEADLINE_MS, MEET_LIFETIME_MS, MEET_MAX_GUEST_CONNECTS, MEET_MAX_MESSAGES,
   MEET_MAX_HOST_MESSAGE_BYTES, MEET_MAX_MESSAGE_BYTES, MEET_MAX_OPEN_PER_DEVICE, MEET_MAX_OPEN_PER_ROOM, MEET_MAX_SOCKETS, MEET_MAX_TOTAL_BYTES, MEET_OPENS_PER_DEVICE_HOUR, MEET_OPENS_PER_ROOM_HOUR, MEET_RATE_MAX_MESSAGES,
-  FIRST_STATEMENT_SKEW_MS, MAX_ADMISSIONS_PER_SIGNER, MAX_KNOWN_KEYS, ROSTER_MAX_PER_SIGNER, ROSTER_MAX_PER_SIGNER_HOUR, ROSTER_MAX_SEEN,
+  FIRST_STATEMENT_SKEW_MS, MAX_KNOWN_KEYS, ROSTER_MAX_PER_SIGNER, ROSTER_MAX_PER_SIGNER_HOUR, ROSTER_MAX_SEEN,
   CONTROL_FRAME_TTL_MS, CONTROL_GROUPS, CONTROL_RESERVE_FRACTION, OTHER_GROUP_MAX_BYTES, OTHER_WRITER_MAX_BYTES, OTHER_WRITER_MAX_FRAMES,
   ROSTER_WRITER_MAX_BYTES, ROSTER_WRITER_MAX_FRAMES, isControlGroup,
   SET_IDLE_ERASE_MS, SIG_HEX, UNAUTH_DEADLINE_MS, UNAUTH_MAX_MESSAGE_BYTES, UNAUTH_MIN_AGE_MS, isCount, isGroupName, isHex, isRegisterKey, packMessage, unpackMessage,
@@ -889,10 +889,8 @@ export class MeshRelayRoom {
       const existing = this.q(`SELECT removed FROM roster WHERE dev=?`, target)[0];
       if (existing) return refuse(Number(existing.removed) === 1 ? "banned" : "already-member");
       if (this.activeDevices().length >= MAX_DEVICES) return refuse("too-many-devices");
-      // WHY (third review, finding 2, N7): ghosts. Charged to the VERIFIED SIGNER only (the signature was checked above), so one device's admissions
-      // can never use up another's, and a set can never name more keys than MAX_KNOWN_KEYS in its lifetime (removed devices keep their ban row).
-      const admitted = Number(this.q(`SELECT count(*) n FROM rentries WHERE signer=? AND kind='add' AND t>0`, signer)[0]!.n);
-      if (admitted >= MAX_ADMISSIONS_PER_SIGNER) return refuse("too-many-admissions");
+      // WHY (third review, finding 2, N7): ghosts. A set can never name more keys than MAX_KNOWN_KEYS in its lifetime (removed devices keep their ban
+      // row). There is no per-signer limit on top (2026-12-22): a lifetime count of 4 stopped a person who had merely re-paired a phone a few times.
       if (this.rosterRowCount() >= MAX_KNOWN_KEYS) return refuse("too-many-keys");
       this.q(`INSERT INTO roster(dev,sign_key,added_at,removed) VALUES(?,?,?,0)`, target, targetKey, this.now());
       this.q(`INSERT INTO rintro(dev,entry) VALUES(?,?)`, target, entry);

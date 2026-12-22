@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { Conn, bytesOf, holdHeader, inRoom, makeSet, rosterAdd, rosterRemove, rosterRename, newDevice, type Device } from "./mesh-helpers";
-import { MAX_ADMISSIONS_PER_SIGNER, MAX_DEVICES, MAX_KNOWN_KEYS, ROSTER_MAX_PER_SIGNER } from "../src/mesh/protocol";
+import { MAX_DEVICES, MAX_KNOWN_KEYS, ROSTER_MAX_PER_SIGNER } from "../src/mesh/protocol";
 import { ANCESTRY_WALK_LIMIT } from "../src/mesh/relay-room";
 import { randomHex } from "../src/mesh/auth";
 
@@ -35,22 +35,10 @@ describe("finding 8: the relay carries no mutual-removal opinion of its own", ()
 });
 
 describe("finding 2: admissions are bounded per signer and in total, so ghosts cannot jam the set", () => {
-  it("one device may sign only MAX_ADMISSIONS_PER_SIGNER adds; its excess is refused, another member's adds are not", async () => {
-    const { room, devices, conns } = await makeSet(["a", "b"]);
-    // makeSet used one of a's admissions (b)
-    for (let i = 1; i < MAX_ADMISSIONS_PER_SIGNER; i++) expect((await rosterAdd(conns[0]!, await newDevice())).h.op, `add ${i}`).toBe("ok");
-    expect((await rosterAdd(conns[0]!, await newDevice())).h.reason).toBe("too-many-admissions");
-    // b has its own allowance: a's volume never displaces it
-    expect((await rosterAdd(conns[1]!, await newDevice())).h.op).toBe("ok");
-    expect((await active(room)).length).toBe(MAX_ADMISSIONS_PER_SIGNER + 2);
-    void devices;
-  });
-  it("the count is charged to the SIGNER, not to the device being added", async () => {
-    const { conns } = await makeSet(["a", "b", "c"]);
-    // c is the target of nothing here; b signs adds: only b's own count moves
-    for (let i = 0; i < MAX_ADMISSIONS_PER_SIGNER; i++) expect((await rosterAdd(conns[1]!, await newDevice())).h.op).toBe("ok");
-    expect((await rosterAdd(conns[1]!, await newDevice())).h.reason).toBe("too-many-admissions");
-    expect((await rosterAdd(conns[2]!, await newDevice())).h.op).toBe("ok");
+  it("one device may add as many as the set holds: a person re-pairing phones is never stopped by a lifetime count", async () => {
+    const { room, conns } = await makeSet(["a", "b"]);
+    for (let i = 1; i < 10; i++) expect((await rosterAdd(conns[0]!, await newDevice())).h.op, `add ${i}`).toBe("ok");
+    expect((await active(room)).length).toBe(11);
   });
   it("a set never names more than MAX_KNOWN_KEYS devices over its lifetime (removed devices keep their row as a ban)", async () => {
     const { room, conns } = await makeSet(["a"]);
@@ -60,7 +48,7 @@ describe("finding 2: admissions are bounded per signer and in total, so ghosts c
   it("the active-device cap still holds (MAX_DEVICES) however many signers add", async () => {
     const { conns } = await makeSet(["a", "b", "c", "d", "e"]);
     let n = 5;
-    for (let s = 0; n < MAX_DEVICES; s = (s + 1) % 5) { const r = await rosterAdd(conns[s]!, await newDevice()); if (r.h.op === "ok") n++; else if (r.h.reason !== "too-many-admissions") throw new Error(JSON.stringify(r.h)); else if (s === 4 && n < MAX_DEVICES) break; }
+    for (let s = 0; n < MAX_DEVICES; s = (s + 1) % 5) { const r = await rosterAdd(conns[s]!, await newDevice()); if (r.h.op === "ok") n++; else throw new Error(JSON.stringify(r.h)); }
     expect(n).toBe(MAX_DEVICES);
     expect((await rosterAdd(conns[0]!, await newDevice())).h.reason).toMatch(/too-many-(devices|admissions)/);
   });
