@@ -1,6 +1,6 @@
 // Input rules for the feedback routes. Pure functions (no bindings) so they
 // test without the worker runtime. They throw plain Error — the route wraps
-// the message in badRequest(), the same split ratings/moderation.ts uses.
+// the message in badRequest().
 
 export const MAX_COMMENT_LEN = 2000;
 /** Links per comment. A link or two is a citation; five is an advert. */
@@ -14,16 +14,9 @@ export function parseVote(raw: unknown): 1 | -1 | null {
   throw new Error("value must be up, down or null");
 }
 
-/** Comment text before persisting: trimmed, bounded, at most a couple of links,
- *  no long repeated-character runs — the review rules relaxed for a conversation
- *  (2000 chars, not the review cap of 500).
- *
- *  Reviews banned URLs outright. Comments must NOT: on a plugin thread "known
- *  issue, see github.com/x/y/issues/3" is the single most useful thing anyone
- *  can leave, and banning it would train people not to bother. Link SPAM is the
- *  actual worry, so cap the count instead; the llama-guard classifier in the
- *  route is the second line. The repeated-character run is 20+, not 10+, so an
- *  ASCII rule (`----------`) or an ellipsis is not "spam". */
+/** Trimmed and bounded. URLs are allowed (a link to a known issue helps), so link spam
+ *  is capped by count. The repeated-character run is 20+ so an ASCII rule or an ellipsis
+ *  is not "spam"; the llama-guard classifier in the route is the second line. */
 export function validateCommentText(raw: unknown): string {
   // Two different failures, two different messages: a number is not an empty
   // comment, and saying so would be a wrong cause in a user-facing string

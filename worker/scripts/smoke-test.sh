@@ -34,23 +34,8 @@ curl -sf -X POST "$HOST/installs" \
   -d '{"plugin_id":"smoke-test:hello"}' | python -m json.tool
 
 echo
-echo "== POST /ratings =="
-curl -sf -X POST "$HOST/ratings" \
-  -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
-  -d '{"plugin_id":"smoke-test:hello","stars":4,"review_text":"works"}' | python -m json.tool
-
-echo
 echo "== GET /stats =="
 curl -sf "$HOST/stats" | python -m json.tool | head -40
-
-echo
-echo "== GET /ratings/:plugin_id =="
-curl -sS "$HOST/ratings/$(printf %s 'smoke-test:hello' | jq -sRr @uri)" | jq .
-
-echo
-echo "== DELETE /ratings/smoke-test:hello =="
-curl -sf -X DELETE "$HOST/ratings/smoke-test:hello" \
-  -H "Authorization: Bearer $TOKEN" | python -m json.tool
 
 echo
 echo "SMOKE TEST PASSED"

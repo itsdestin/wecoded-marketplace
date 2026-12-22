@@ -10,7 +10,7 @@ import { createTestAccount, issueTestSession } from "./helpers";
 // 600ms a loaded machine let it close between the two reports (the "draw" test
 // failed under the full suite, 2026-10-13). Expiry is tested by AGEING the slot
 // (ageResultSlots below), not by sleeping through the window.
-// PRESENCE_STALE_MS=800 is the presence liveness threshold (see presence.test.ts).
+// PRESENCE_STALE_MS=3000 is the presence liveness threshold (see presence.test.ts).
 const RESULT_TIMEOUT_MS = 10_000;
 const presenceStub = () => env.PRESENCE.get(env.PRESENCE.idFromName("global"));
 

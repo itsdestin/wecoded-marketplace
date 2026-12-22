@@ -64,6 +64,20 @@ describe("GET /auth/export", () => {
     expect(body.comments.find((c) => c.id === "c2")!.hidden).toBe(1);
   });
 
+  it("carries stored star reviews and review reports, which no route writes any more", async () => {
+    const me = await createTestAccount();
+    const other = await createTestAccount();
+    await env.DB.batch([
+      env.DB.prepare("INSERT INTO ratings (user_id, plugin_id, stars, review_text, created_at, updated_at) VALUES (?, 'p1', 4, 'mine', 1, 1)").bind(me.userId),
+      env.DB.prepare("INSERT INTO reports (id, rating_user_id, rating_plugin_id, reporter_user_id, created_at) VALUES (?, ?, 'p1', ?, 1)").bind(`rep_${me.userId}`, other.userId, me.userId),
+    ]);
+    const token = await issueTestSession(me);
+    const res = await SELF.fetch("https://test.local/auth/export", { headers: { Authorization: `Bearer ${token}` } });
+    const body = await res.json<{ ratings: unknown[]; reports: unknown[] }>();
+    expect(body.ratings).toEqual([expect.objectContaining({ plugin_id: "p1", stars: 4, review_text: "mine" })]);
+    expect(body.reports).toEqual([expect.objectContaining({ rating_plugin_id: "p1", reporter_user_id: me.userId })]);
+  });
+
   it("surfaces pending friend requests in both directions with the other party's id", async () => {
     const me = await createTestAccount();
     const sender = await createTestAccount();

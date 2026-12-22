@@ -2,9 +2,9 @@ import { env, SELF, runDurableObjectAlarm } from "cloudflare:test";
 import { describe, it, expect } from "vitest";
 import { createTestAccount, issueTestSession } from "./helpers";
 
-// [env.test.vars] sets PRESENCE_STALE_MS=800 so staleness is reachable in-test;
+// [env.test.vars] sets PRESENCE_STALE_MS=3000 so staleness is reachable in-test;
 // production defaults to the generous rollout threshold (see presence-room.ts).
-const STALE_MS = 800;
+const STALE_MS = 3000;
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 const ping = (ws: WebSocket) => ws.send(JSON.stringify({ type: "ping" }));
 const presenceStub = () => env.PRESENCE.get(env.PRESENCE.idFromName("global"));

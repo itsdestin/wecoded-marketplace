@@ -1,6 +1,6 @@
 # Marketplace Worker
 
-Cloudflare Worker backing install tracking, ratings, **thumbs + comments**, and theme likes for the YouCoded marketplace.
+Cloudflare Worker backing install tracking, **thumbs + comments**, and theme likes for the YouCoded marketplace.
 
 ## Local dev
 
@@ -49,14 +49,7 @@ npx wrangler d1 execute marketplace --remote --command \
 
 ## Moderation workflow
 
-1. Report arrives: `GET /admin/reports` (requires admin bearer token).
-2. Inspect review: review_text is shown inline with the report row.
-3. Hide: `DELETE /admin/ratings/<user_id>/<plugin_id>` — also resolves matching reports.
-4. Dismiss (leave rating visible): update the report row manually:
-   ```bash
-   npx wrangler d1 execute marketplace --remote --command \
-     "UPDATE reports SET resolved_at=strftime('%s','now'), resolution='dismissed' WHERE id='<report_id>';"
-   ```
+Star reviews and reports on them are retired. Their tables stay for account export and deletion.
 
 ### Item reports (a skill, plugin or theme itself)
 
@@ -76,11 +69,11 @@ recent-comments list *is* the queue:
 - `DELETE /admin/comments/<id>` — hides one. Returns `404` if the id is unknown, so a stale
   list reports itself instead of claiming success.
 
-Both need an admin GitHub identity, the same gate as `DELETE /admin/ratings/...`. Hiding sets
+Both need an admin GitHub identity, the same gate as the item-report queue. Hiding sets
 `hidden = 1` and **never deletes the row** — a mistaken takedown is reversible and the row is
 the only record the comment existed. **This is the only takedown path in v1.**
 
-`POST /comments` runs the same `llama-guard-3-8b` classifier as reviews; flagged text is
+`POST /comments` runs the `llama-guard-3-8b` classifier; flagged text is
 stored with `hidden = 1` and never listed by `GET /comments/<id>`. Note the classifier
 **fails open** when the AI binding is missing, and it is missing under test — so this path is
 only ever exercised in production, which is exactly why the admin routes above exist.
