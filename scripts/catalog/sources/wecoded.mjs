@@ -2,6 +2,7 @@
 // Anthropic official list). Emits the bundle rows AND one row per member
 // (skill / specialist / connection) so the type tabs and search can show them.
 import fs from "node:fs";
+import { execFileSync } from "node:child_process";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { github, githubRaw } from "../lib/http.mjs";
@@ -236,7 +237,22 @@ function members(e) {
 }
 const memberIds = (e) => members(e).map((m) => m.id);
 
-export async function normalise(index, files = fetchFiles, repo = repoFacts(), known = {}) {
+/** For a plugin that lives in this repository: the last commit that touched its folder, and the
+ *  folder's git tree hash. Both move only when its files do, which is what "there is an update" means.
+ *  Needs full history; a shallow checkout would name the newest commit for every plugin. */
+export function ownFacts(sourceRef, run = (args) => execFileSync("git", args, { cwd: ROOT, encoding: "utf8" }).trim()) {
+  if (!sourceRef || sourceRef.startsWith("-") || sourceRef.includes("..")) return {};
+  const folder = sourceRef.replace(/^\.\//, "").replace(/\/+$/, "");
+  try {
+    if (run(["rev-parse", "--is-shallow-repository"]) === "true") return {};
+    const commit = run(["log", "-1", "--format=%H", "--", folder]);
+    return commit ? { commit, tree: run(["rev-parse", `HEAD:${folder}`]) } : {};
+  } catch {
+    return {}; // not a git checkout: list it without them, as before
+  }
+}
+
+export async function normalise(index, files = fetchFiles, repo = repoFacts(), known = {}, own = ownFacts) {
   const out = [];
   const skipped = [];
   for (const e of index) {
@@ -247,13 +263,14 @@ export async function normalise(index, files = fetchFiles, repo = repoFacts(), k
     // see Interfaces. If the named ref cannot be resolved, head is undefined and the
     // recorded sourceSha (taken from that same ref by sync.js) is used — never the
     // default branch, which is the wrong code for these entries.
-    const sourceCommit = facts.head ?? (isOurs ? undefined : e.sourceSha);
+    const mine = isOurs && e.sourceType === "local" ? own(e.sourceRef) : {};
+    const sourceCommit = isOurs ? mine.commit : facts.head ?? e.sourceSha;
     // Unchanged since the catalog last looked → do not emit it, do not download anything;
     // report it (and its members) as skipped so the retire step knows it was seen. The
     // Worker never hears about it, so it writes nothing (rule 3).
     // skipKey, not the bare commit: an unmoved repo scanned by an older rule set is not
     // up to date. See Interfaces, "Only re-read what changed".
-    if (!!sourceCommit && known[e.id] === skipKey(sourceCommit)) {
+    if (!isOurs && !!sourceCommit && known[e.id] === skipKey(sourceCommit)) {
       skipped.push(e.id, ...memberIds(e));
       continue;
     }
@@ -275,7 +292,7 @@ export async function normalise(index, files = fetchFiles, repo = repoFacts(), k
       source: isOurs ? "wecoded" : "anthropic",
       origin: isOurs ? "youcoded" : "verified",
       mirroredFrom: isOurs ? undefined : OFFICIAL,
-      license: facts.license, stars: facts.stars, sourceCommit,
+      license: facts.license, stars: facts.stars, sourceCommit, sourceTree: mine.tree,
       author: e.author, repoUrl: e.repoUrl, tags: e.tags, category: e.category, lifeArea: e.lifeArea, audience: e.audience,
       version: e.version, publishedAt: e.publishedAt,
     };

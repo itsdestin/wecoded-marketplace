@@ -109,6 +109,7 @@ export function makeEntry(o) {
       capabilities: dedupeCapabilities(o.capabilities),
       ...(o.license ? { license: o.license } : {}),
       ...(o.sourceCommit ? { sourceCommit: o.sourceCommit } : {}),
+      ...(o.sourceTree ? { sourceTree: o.sourceTree } : {}),
       ...(o.partOf ? { partOf: o.partOf } : {}),
       ...(o.upstreamId ? { upstreamId: o.upstreamId } : {}),
       ...(typeof o.stars === "number" ? { stars: o.stars } : {}),
