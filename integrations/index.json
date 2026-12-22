@@ -95,7 +95,7 @@
         "keyName": "TODOIST_API_KEY",
         "requiresOAuth": false
       },
-      "status": "available",
+      "status": "planned",
       "accentColor": "#E44332",
       "iconUrl": "icons/todoist.svg",
       "lifeArea": [

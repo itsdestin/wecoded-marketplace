@@ -121,7 +121,7 @@
     {
       "name": "youcoded-messaging",
       "displayName": "Messaging",
-      "description": "Send and read SMS/iMessage via MCP servers",
+      "description": "Send and read Google Messages texts from a Windows computer",
       "author": {
         "name": "@destin",
         "github": "destinationunknown"
