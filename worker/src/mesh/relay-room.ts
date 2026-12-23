@@ -75,8 +75,8 @@ export interface MeshLimits {
  *  enforces only what CURRENT members signed, in the one conservative reading: both removals stand, because a ban here only ever reduces who may
  *  connect and never grants anyone anything. KNOWN LIMIT: a removal the app later judges void leaves that device banned at the relay. */
 
-/** Most statement ids the ancestry walk will visit (a log is capped at 8192 entries); named so a test can prove the bound exists. */
-export const ANCESTRY_WALK_LIMIT = 8192;
+/** Most statement ids the ancestry walk will visit (a log is capped at 16384 entries); named so a test can prove the bound exists. */
+export const ANCESTRY_WALK_LIMIT = 16384;
 
 const TEXT = new TextEncoder();
 // Same cap as MAX_HEADER_BYTES for a meeting message's header (kept as its own name so a meeting header could be tightened alone).
