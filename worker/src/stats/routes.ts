@@ -14,8 +14,10 @@ const THEME_ID_PREFIX = "theme:";
 
 // WHY a shared cached copy: this route is public, unauthenticated and runs three
 // whole-table scans, so a loop of requests could burn the day's database read
-// allowance. Everyone now shares one answer that is at most two minutes old.
-const DEFAULT_STATS_TTL_SEC = 120;
+// allowance. Everyone now shares one answer that is at most half an hour old.
+// WHY half an hour: each refresh is one KV save per region, and the free plan allows
+// about 1,000 saves a day across the whole account. Two minutes used up to 720.
+export const DEFAULT_STATS_TTL_SEC = 1800;
 
 statsRoutes.get("/stats", async (c) => {
   const ttl = c.env.STATS_CACHE_TTL_SEC !== undefined ? Number(c.env.STATS_CACHE_TTL_SEC) : DEFAULT_STATS_TTL_SEC;
