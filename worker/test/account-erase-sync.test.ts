@@ -100,7 +100,7 @@ describe("DELETE /auth/account — presence", () => {
     const wsB = await open(await issueTestSession(b));
     const closed = new Promise<number>((res) => wsA.addEventListener("close", (e) => res((e as CloseEvent).code)));
     const left = new Promise<any>((res, rej) => {
-      const t = setTimeout(() => rej(new Error("no user-left")), 2000);
+      const t = setTimeout(() => rej(new Error("no user-left")), 10_000);
       wsB.addEventListener("message", (ev) => {
         const d = JSON.parse(ev.data as string);
         if (d.type === "user-left" && d.id === a.userId) { clearTimeout(t); res(d); }

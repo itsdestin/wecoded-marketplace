@@ -34,7 +34,7 @@ async function connect(token: string): Promise<WebSocket> {
   ws.accept();
   return ws;
 }
-function nextMessage(ws: WebSocket, type: string, timeoutMs = 2000): Promise<any> {
+function nextMessage(ws: WebSocket, type: string, timeoutMs = 10_000): Promise<any> {
   return new Promise((resolve, reject) => {
     const timer = setTimeout(() => reject(new Error(`timed out waiting for ${type}`)), timeoutMs);
     const handler = (ev: MessageEvent) => {

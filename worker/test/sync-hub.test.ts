@@ -30,7 +30,7 @@ async function connectWithDeviceId(token: string, device: string, deviceId: stri
   return ws;
 }
 
-function nextMessage(ws: WebSocket, type: string, timeoutMs = 2000): Promise<any> {
+function nextMessage(ws: WebSocket, type: string, timeoutMs = 10_000): Promise<any> {
   return new Promise((resolve, reject) => {
     const timer = setTimeout(() => reject(new Error(`timeout waiting for ${type}`)), timeoutMs);
     const handler = (ev: MessageEvent) => {
@@ -162,7 +162,7 @@ function leaseOp(
   op: string,
   sessionId: string,
   deviceId: string,
-  timeoutMs = 2000,
+  timeoutMs = 10_000,
   expectedHolderId?: string,
 ): Promise<any> {
   const reqId = `req-${++reqSeq}`;

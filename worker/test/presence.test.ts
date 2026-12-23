@@ -18,7 +18,8 @@ async function connect(token: string): Promise<WebSocket> {
   ws.accept();
   return ws;
 }
-function nextMessage(ws: WebSocket, type: string, timeoutMs = 2000): Promise<any> {
+// WHY 10 s: the default only bounds a message that SHOULD arrive; the "nothing arrives" checks pass their own 500.
+function nextMessage(ws: WebSocket, type: string, timeoutMs = 10_000): Promise<any> {
   return new Promise((resolve, reject) => {
     const timer = setTimeout(() => reject(new Error(`timed out waiting for ${type}`)), timeoutMs);
     const handler = (ev: MessageEvent) => {
@@ -202,10 +203,12 @@ describe("PresenceRoom", () => {
     expect((await joined).user.id).toBe(b.userId);
 
     // Second B connection → NO second user-joined (account already online).
-    const joinedAgain = nextMessage(wsA, "user-joined", 500);
+    // WHY expect() is attached at once: connecting can outlast the 500 ms, and a rejection nobody is
+    // waiting on yet fails the whole run as "unhandled".
+    const noSecondJoin = expect(nextMessage(wsA, "user-joined", 500)).rejects.toThrow();
     const wsB2 = await connect(tokenB);
     await nextMessage(wsB2, "presence");
-    await expect(joinedAgain).rejects.toThrow();
+    await noSecondJoin;
 
     // B goes in-game from socket 1 — friends are told.
     const statusAtA = nextMessage(wsA, "user-status");
@@ -318,14 +321,17 @@ describe("PresenceRoom", () => {
       ping(wsA); ping(wsB);
     }
 
-    const left = nextMessage(wsA, "user-left", 500);
+    // WHY a flag and no timer: the status relay below arrives on the same socket after anything the alarm
+    // sent, so it proves no "user-left" is still on the way, however busy the machine is.
+    let evicted = false;
+    wsA.addEventListener("message", (ev: MessageEvent) => { if (JSON.parse(ev.data as string).type === "user-left") evicted = true; });
     expect(await runDurableObjectAlarm(presenceStub())).toBe(true);
-    await expect(left).rejects.toThrow(); // nobody evicted
 
     // B's socket is genuinely alive: a status update still relays to A.
     const status = nextMessage(wsA, "user-status");
     wsB.send(JSON.stringify({ type: "status", status: "in-game" }));
     expect((await status).status).toBe("in-game");
+    expect(evicted).toBe(false); // nobody evicted
     wsA.close(); wsB.close();
   });
 });

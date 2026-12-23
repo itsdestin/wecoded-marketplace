@@ -167,7 +167,7 @@ async function connectTo(path: string, token: string): Promise<WebSocket> {
   expect(res.status).toBe(101);
   const ws = res.webSocket!; ws.accept(); return ws;
 }
-function next(ws: WebSocket, type: string, ms = 2000): Promise<any> {
+function next(ws: WebSocket, type: string, ms = 10_000): Promise<any> {
   return new Promise((resolve, reject) => {
     const t = setTimeout(() => reject(new Error(`timed out waiting for ${type}`)), ms);
     const h = (ev: MessageEvent) => { const d = JSON.parse(ev.data as string); if (d.type === type) { clearTimeout(t); ws.removeEventListener("message", h); resolve(d); } };

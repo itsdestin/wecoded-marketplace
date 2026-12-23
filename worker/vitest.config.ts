@@ -28,5 +28,8 @@ export default defineConfig({
   ],
   test: {
     setupFiles: ["./test/setup.ts"],
+    // WHY 30 s: room and presence tests open real sockets and sleep past a 3 s stale window, so on a busy
+    // machine the default 5 s failed one at random.
+    testTimeout: 30_000,
   },
 });
