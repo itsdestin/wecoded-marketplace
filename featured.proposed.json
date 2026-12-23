@@ -1,0 +1,98 @@
+{
+  "hero": [
+    {
+      "id": "google-services",
+      "blurb": "Gmail, Calendar, Drive, Docs, Sheets and Slides, with your own Google account.",
+      "accentColor": "#d8a84b"
+    },
+    {
+      "id": "youcoded-encyclopedia",
+      "blurb": "Your personal knowledge graph — facts, notes, and memories that persist across sessions.",
+      "accentColor": "#6b8ecf"
+    },
+    {
+      "id": "superpowers",
+      "blurb": "Teach Claude brainstorming, planning, TDD, and subagent-driven development — built-in.",
+      "accentColor": "#7bc56b"
+    }
+  ],
+  "rails": [
+    {
+      "title": "Editor's Choice",
+      "description": "What I'm using this week.",
+      "slugs": [
+        "google-services",
+        "youcoded-encyclopedia",
+        "spotify-services",
+        "youcoded-inbox",
+        "civic-report",
+        "wecoded-themes-plugin",
+        "superpowers"
+      ]
+    },
+    {
+      "title": "If you journal",
+      "description": "Capture, recall, connect.",
+      "slugs": [
+        "youcoded-encyclopedia",
+        "youcoded-inbox",
+        "remember",
+        "notion"
+      ]
+    },
+    {
+      "title": "For everyday life",
+      "description": "Not just for coders.",
+      "slugs": [
+        "google-services",
+        "spotify-services",
+        "youcoded-chatsearch",
+        "civic-report",
+        "youcoded-messaging"
+      ]
+    },
+    {
+      "title": "Build your own",
+      "description": "Build with conversation, not code.",
+      "slugs": [
+        "skill-creator",
+        "plugin-dev",
+        "mcp-server-dev",
+        "wecoded-marketplace-publisher",
+        "wecoded-themes-plugin"
+      ]
+    },
+    {
+      "title": "Make Claude better",
+      "description": "Meta-skills that level up every workflow.",
+      "slugs": [
+        "superpowers",
+        "remember",
+        "claude-md-management",
+        "hookify",
+        "youcoded-output-styles"
+      ]
+    },
+    {
+      "title": "For fun",
+      "description": "Quirkier picks worth a try.",
+      "slugs": [
+        "math-olympiad",
+        "session-report",
+        "ralph-loop"
+      ]
+    }
+  ],
+  "skills": [
+    {
+      "id": "code-review",
+      "tagline": "AI-powered PR analysis with specialized review agents"
+    }
+  ],
+  "themes": [
+    {
+      "slug": "golden-sunbreak",
+      "tagline": "Weathering With You — Tokyo bathed in god-ray light"
+    }
+  ]
+}

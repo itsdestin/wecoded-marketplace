@@ -375,6 +375,10 @@ jobs:
         run: |
           if git diff --quiet ${{ github.event.pull_request.base.sha }} HEAD -- wecoded-pages-plugin/; then echo "unchanged"; exit 0; fi
           node --test wecoded-pages-plugin/tests/*.test.mjs
+      # WHY: the app silently drops a banner or row id it cannot find, so a typo there is invisible.
+      - name: Check the featured list's ids are live listings
+        if: always()
+        run: node --test scripts/featured/featured.test.mjs
 
   # ── Auto-rebuild on merge (runs on push to master) ─────────────────────────
   rebuild:
