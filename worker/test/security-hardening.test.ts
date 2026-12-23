@@ -6,6 +6,7 @@ import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 import { app } from "../src/index";
 import { escapeHtml } from "../src/lib/html";
 import { cachedText } from "../src/lib/kv-cache";
+import { DEFAULT_STATS_TTL_SEC } from "../src/stats/routes";
 import { requireCatalogId, filterCatalogIds } from "../src/lib/validate";
 import { MAX_THEME_LIKES_PER_USER } from "../src/themes/routes";
 import { MAX_LEASES_PER_ROOM } from "../src/sync/room";
@@ -75,6 +76,17 @@ describe("POST /app/heartbeat plausibility", () => {
 });
 
 describe("cachedText (stats cache helper)", () => {
+  it("keeps a day of default refreshes to a small share of the free plan's 1,000 KV writes", async () => {
+    let writes = 0;
+    const store = new Map<string, string>();
+    const kv = {
+      get: async (k: string) => (store.has(k) ? JSON.parse(store.get(k)!) : null),
+      put: async (k: string, v: string) => { writes++; store.set(k, v); },
+    } as unknown as KVNamespace;
+    for (let s = 0; s < 86_400; s += 60) await cachedText(kv, "t:day", DEFAULT_STATS_TTL_SEC, async () => "x", 1_000_000 + s * 1000);
+    expect(writes).toBeLessThanOrEqual(50);
+  });
+
   it("serves the stored copy inside the window and recomputes after it", async () => {
     const compute = vi.fn(async () => `v${compute.mock.calls.length}`);
     const kv = env.CATALOG_KV!;
