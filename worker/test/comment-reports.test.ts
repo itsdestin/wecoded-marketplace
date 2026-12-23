@@ -168,3 +168,33 @@ it("the hourly push counts comment reports too, without saying whose or what", a
   expect(bodies[0]).toContain("1");
   expect(bodies[0]).not.toContain("secret words");
 });
+
+// Deleting an account takes its reports with it. Without a restore, three throwaway accounts could report a
+// comment and then delete themselves, leaving it hidden with nothing in the queue and no route to show it.
+describe("a reporter who deletes their account", () => {
+  const erase = async (token: string) => expect((await call("/auth/account", token, "DELETE")).status).toBe(204);
+
+  it("shows the comment again once no report is left to decide", async () => {
+    const author = await person();
+    const reporters = [await person(), await person(), await person()];
+    await comment(author.userId, "c1");
+    for (const r of reporters) expect((await report(r.token, "c1")).status).toBe(200);
+    expect((await row("c1"))!.hidden).toBe(1);
+    // One report left: still hidden, still in the queue for a person to decide.
+    await erase(reporters[0]!.token);
+    await erase(reporters[1]!.token);
+    expect((await row("c1"))!.hidden).toBe(1);
+    await erase(reporters[2]!.token);
+    expect((await row("c1"))!.hidden).toBe(0);
+  });
+
+  it("does not show a comment that something other than reports hid", async () => {
+    const author = await person();
+    const reporter = await person();
+    await comment(author.userId, "held", 1);
+    await env.DB.prepare("INSERT INTO comment_reports (id, comment_id, reporter_user_id, created_at) VALUES ('x', 'held', ?, 1)")
+      .bind(reporter.userId).run();
+    await erase(reporter.token);
+    expect((await row("held"))!.hidden).toBe(1);
+  });
+});

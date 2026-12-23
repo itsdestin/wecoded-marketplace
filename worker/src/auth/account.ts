@@ -197,6 +197,14 @@ accountRoutes.delete("/auth/account", requireAuth, async (c) => {
     c.env.DB.prepare(
       "INSERT OR REPLACE INTO handle_releases (handle, released_at) SELECT handle, ? FROM users WHERE id = ? AND handle IS NOT NULL"
     ).bind(now, userId),
+    // WHY: deleting the account takes the reports it filed. A comment those reports hid, with no other report left
+    // to decide, would stay hidden with nothing in the queue - so report-then-delete-account would silence anyone.
+    c.env.DB.prepare(
+      `UPDATE comments SET hidden = 0
+       WHERE id IN (SELECT comment_id FROM comment_reports WHERE reporter_user_id = ?1 AND resolved_at IS NULL AND hid_comment = 1)
+         AND NOT EXISTS (SELECT 1 FROM comment_reports r WHERE r.comment_id = comments.id AND r.reporter_user_id != ?1
+                           AND r.resolved_at IS NULL AND r.hid_comment = 1)`
+    ).bind(userId),
     c.env.DB.prepare("DELETE FROM users WHERE id = ?").bind(userId),
   ]);
   return c.body(null, 204);
