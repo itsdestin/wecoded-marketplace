@@ -114,6 +114,7 @@ export function makeEntry(o) {
       ...(o.sourceCommit ? { sourceCommit: o.sourceCommit } : {}),
       ...(o.sourceTree ? { sourceTree: o.sourceTree } : {}),
       ...(o.partOf ? { partOf: o.partOf } : {}),
+      ...(o.basedOn ? { basedOn: o.basedOn } : {}),
       ...(o.upstreamId ? { upstreamId: o.upstreamId } : {}),
       ...(typeof o.stars === "number" ? { stars: o.stars } : {}),
       // Page-only facts (scripts/catalog/sources/pages.mjs). Nothing in it may move on its own (rule 3).

@@ -301,3 +301,18 @@ test("a plugin in a subfolder is listed with that folder's own hash, members inc
   const { rows } = await normalise([entry], files, async () => ({ head: "c".repeat(40) }));
   assert.deepEqual(rows.map((r) => r.catalog.sourceTree), ["folderhash", "folderhash"]);
 });
+
+// WHY (marketplace complete, "Originally forked from: X" + "See variants"): the app finds a listing's family
+// from `catalog.basedOn` on each listing. It is the author's own claim, so only an id and a version pass
+// through - never a name, which the app takes from the listing the id points at.
+test("a plugin that says what it was made from is listed with that id, and nothing else it claims", async () => {
+  const mk = (id, basedOn) => ({ id, displayName: id, sourceType: "local", sourceRef: id, sourceMarketplace: "youcoded", basedOn });
+  const { rows } = await normalise([
+    mk("copy", { id: "youcoded-inbox", version: "1.2.0", name: "Anything I Like" }),
+    mk("self", { id: "self" }),
+    mk("junk", { id: "no spaces or <tags>" }),
+    mk("plain"),
+  ], async () => ({ ok: true, files: [] }), async () => null, {}, () => ({}));
+  const by = Object.fromEntries(rows.map((r) => [r.id, r.catalog.basedOn]));
+  assert.deepEqual(by, { copy: { id: "youcoded-inbox", version: "1.2.0" }, self: undefined, junk: undefined, plain: undefined });
+});

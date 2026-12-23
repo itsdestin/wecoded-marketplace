@@ -533,3 +533,14 @@ describe("updatedAt: when a listing's own files last changed", () => {
     expect((await stored("u")).catalog.sourceTree).toBeUndefined();
   });
 });
+
+describe("basedOn (\"Originally forked from\")", () => {
+  it("is stored as sent, and goes when the author removes it", async () => {
+    const cat = (extra: Record<string, unknown>) => ({ itemType: "plugin", origin: { tier: "youcoded" }, scan: { status: "unchecked" }, capabilities: [], ...extra });
+    const send = (extra: Record<string, unknown>) => post("/admin/catalog/upsert", { source: "wecoded", run_id: "r", entries: [entry("kid", { catalog: cat(extra) })] });
+    await send({ basedOn: { id: "parent" } });
+    expect((await stored("kid")).catalog.basedOn).toEqual({ id: "parent" });
+    await send({});
+    expect((await stored("kid")).catalog.basedOn).toBeUndefined();
+  });
+});

@@ -7,6 +7,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { github, githubRaw } from "../lib/http.mjs";
 import { makeEntry } from "../lib/entry.mjs";
+import basedOnLib from "../../based-on.js";
 import { scanFiles, addsLine, mcpCapabilities, hooksCapability, skipKey, SCAN_RULES_VERSION } from "../lib/capabilities.mjs";
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "..", "..");
@@ -300,7 +301,7 @@ export async function normalise(index, files = fetchFiles, repo = repoFacts(), k
     };
     out.push(makeEntry({ ...base, id: e.id, itemType: "plugin", displayName: e.displayName, description: e.description, tagline: e.tagline, longDescription: e.longDescription,
       sourceType: e.sourceType, sourceRef: e.sourceRef, sourceSubdir: e.sourceSubdir, sourceSha: e.sourceSha, components: e.components,
-      capabilities: caps, scan }));
+      basedOn: basedOnLib.readBasedOn(e.basedOn, e.id), capabilities: caps, scan }));
     // Descriptions are deliberately EMPTY — see the note below.
     for (const m of members(e)) out.push(makeEntry({ ...base, id: m.id, itemType: m.itemType, displayName: m.displayName, description: "",
       sourceType: e.sourceType, sourceRef: e.sourceRef, sourceSubdir: e.sourceSubdir, pluginName: e.id, partOf: { id: e.id, displayName: e.displayName }, capabilities: [], scan }));

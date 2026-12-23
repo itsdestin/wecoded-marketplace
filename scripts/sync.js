@@ -23,6 +23,7 @@ const crypto = require("crypto");
 const https = require("https");
 
 const { normalizeTags } = require("./schema");
+const { readBasedOn } = require("./based-on");
 const {
   extractLocalComponents,
   extractRemoteComponents,
@@ -350,7 +351,10 @@ async function main() {
       const pluginDir = path.join(__dirname, "..", entry.sourceRef);
       for (const rel of ["plugin.json", ".claude-plugin/plugin.json"]) {
         try {
-          const v = JSON.parse(fs.readFileSync(path.join(pluginDir, rel), "utf8")).version;
+          const manifest = JSON.parse(fs.readFileSync(path.join(pluginDir, rel), "utf8"));
+          const basedOn = readBasedOn(manifest.basedOn, entry.id);
+          if (basedOn) entry.basedOn = basedOn;
+          const v = manifest.version;
           if (typeof v === "string" && v) { entry.version = v; entry.manifestVersion = true; break; }
         } catch { /* no manifest here — try the next layout */ }
       }

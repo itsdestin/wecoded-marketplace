@@ -90,6 +90,9 @@ function mergeOntoStored(incoming: IngestEntry, storedJson: string | null, nowIs
   }
   // A folder hash belongs to one commit. A row that states a new commit and no hash must not keep the old one.
   if (a.sourceCommit !== undefined && a.sourceTree === undefined && a.sourceCommit !== b.sourceCommit) delete merged.sourceTree;
+  // Comes only from our own index.json, which is never half-read, so a row without it means the author
+  // removed it. (A page's own `basedOn` sits inside `page`, which is replaced whole.)
+  if (a.basedOn === undefined) delete merged.basedOn;
   // `b.scan &&` is not just a type guard: a higher stored rank can only come from a
   // stored scan that exists, so this can never skip a downgrade we meant to block.
   if (b.scan && (SCAN_RANK[a.scan?.status ?? "unchecked"] ?? 0) < (SCAN_RANK[b.scan.status ?? "unchecked"] ?? 0)) {
