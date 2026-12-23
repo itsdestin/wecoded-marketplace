@@ -90,6 +90,8 @@ function constantTimeEqual(a: string, b: string): boolean {
   return d === 0;
 }
 
+/** The most groups a sign-in rings for (`ringUnread`); each costs the device two messages of its allowance. */
+const MAX_RINGS_AT_SIGN_IN = 200;
 export class MeshRelayRoom {
   private sql: SqlStorage;
   // WHY (review S5): in public mode a log line must not carry any part of the room id (the platform keeps logs; a room id is a handle on a
@@ -484,7 +486,14 @@ export class MeshRelayRoom {
     if (t - this.metaNum("last_connect", 0) > 3_600_000) this.metaSet("last_connect", t);
     await this.arm();
     this.send(ws, { op: "auth-result", r: "ok", created, usage: this.usage(), devices: this.activeDevices(), ...this.idOf(h) });
+    this.ringUnread(ws, dev);
     this.announcePresence(dev, "on");
+  }
+  /** Ring a device that has just signed in for each group that holds more than it has acknowledged, newest first: the doorbells it missed while it was away. WHY only groups it has acknowledged before: a
+   *  device with a thousand chats would otherwise have to read them all to find the one with a new line, and a device that has read nothing yet (a first copy) is not rung at all and keeps its own order. */
+  private ringUnread(ws: WebSocket, dev: string): void {
+    const rows = this.q(`SELECT gr.g g, gr.next_seq n FROM groups gr JOIN recv r ON r.g=gr.g AND r.dev=? WHERE gr.bytes>0 AND gr.next_seq-1>r.through ORDER BY gr.last_touch DESC LIMIT ?`, dev, MAX_RINGS_AT_SIGN_IN);
+    for (const r of rows) this.send(ws, { op: "doorbell", g: String(r.g), seq: Number(r.n) - 1 });
   }
   /** Device ids (hex) the relay must never let start the room again: removed devices of this life, plus any carried over from an earlier idle erase. */
   private bannedIds(): string[] {

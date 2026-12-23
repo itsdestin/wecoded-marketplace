@@ -152,6 +152,24 @@ describe("doorbell", () => {
     expect((await b.waitFor("doorbell")).h.seq).toBe(second.h.seq);
   });
 
+  it("a device that signs in again is rung for the groups that got something it has not acknowledged, and for nothing else", async () => {
+    const { room, devices, conns } = await makeSet(["a", "b"]);
+    const [a, b] = conns as [Conn, Conn];
+    const read = await a.call(holdHeader(devices[0]!, "chat:read", 1) as any, bytesOf(10));
+    const more = await a.call(holdHeader(devices[0]!, "chat:more", 2) as any, bytesOf(10));
+    await b.waitFor("doorbell"); await b.waitFor("doorbell");
+    await b.call({ op: "received", g: "chat:read", through: read.h.seq as number } as any);
+    await b.call({ op: "received", g: "chat:more", through: more.h.seq as number } as any);
+    b.ws.close(1000, "away");
+    const newer = await a.call(holdHeader(devices[0]!, "chat:more", 3) as any, bytesOf(10));
+    await a.call(holdHeader(devices[0]!, "chat:never-read", 4) as any, bytesOf(10));
+    const again = await Conn.open(room);
+    expect((await again.auth(devices[1]!)).h.r).toBe("ok");
+    expect((await again.waitFor("doorbell")).h).toMatchObject({ g: "chat:more", seq: newer.h.seq });
+    await new Promise((r) => setTimeout(r, 30));
+    expect(again.inbox.filter((m) => m.h.op === "doorbell")).toHaveLength(0);
+  });
+
   it("a refused or duplicate hold rings nothing", async () => {
     const { devices, conns } = await makeSet(["a", "b"]);
     const [a, b] = conns as [Conn, Conn];
