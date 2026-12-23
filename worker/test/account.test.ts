@@ -176,12 +176,13 @@ describe("DELETE /auth/account", () => {
     await env.DB.prepare("INSERT INTO installs (user_id, plugin_id, installed_at) VALUES (?, 'p1', ?)").bind(acct.userId, now).run();
     await env.DB.prepare("INSERT INTO ratings (user_id, plugin_id, stars, created_at, updated_at) VALUES (?, 'p1', 5, ?, ?)").bind(acct.userId, now, now).run();
     await env.DB.prepare("INSERT INTO theme_likes (user_id, theme_id, liked_at) VALUES (?, 't1', ?)").bind(acct.userId, now).run();
+    await env.DB.prepare("INSERT INTO reports (id, rating_user_id, rating_plugin_id, reporter_user_id, created_at) VALUES ('rr1', 'someone', 'p1', ?, ?)").bind(acct.userId, now).run();
     await env.DB.prepare("INSERT INTO item_reports (id, item_kind, item_id, reporter_user_id, created_at) VALUES ('ir1', 'theme', 't1', ?, ?)").bind(acct.userId, now).run();
 
     const res = await authed("/auth/account", token, { method: "DELETE" });
     expect(res.status).toBe(204);
 
-    for (const [table, col] of [["users", "id"], ["identities", "user_id"], ["sessions", "user_id"], ["installs", "user_id"], ["ratings", "user_id"], ["theme_likes", "user_id"], ["item_reports", "reporter_user_id"]] as const) {
+    for (const [table, col] of [["users", "id"], ["identities", "user_id"], ["sessions", "user_id"], ["installs", "user_id"], ["ratings", "user_id"], ["theme_likes", "user_id"], ["reports", "reporter_user_id"], ["item_reports", "reporter_user_id"]] as const) {
       const row = await env.DB.prepare(`SELECT count(*) AS n FROM ${table} WHERE ${col} = ?`).bind(acct.userId).first<{ n: number }>();
       expect(row!.n, table).toBe(0);
     }

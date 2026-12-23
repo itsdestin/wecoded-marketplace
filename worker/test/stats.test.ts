@@ -59,27 +59,11 @@ describe("GET /stats", () => {
     expect(body.plugins["foo"]?.installs).toBe(2);
   });
 
-  it("returns Bayesian-averaged rating and review count", async () => {
+  it("reports nothing from stored star reviews", async () => {
     await seedRatings("foo", [5]);
-    const res = await SELF.fetch("https://test.local/stats");
-    const body = await res.json() as { plugins: Record<string, { rating: number; review_count: number }> };
-    expect(body.plugins["foo"]?.review_count).toBe(1);
-    expect(body.plugins["foo"]?.rating).toBeCloseTo(3.75, 2);
-  });
-
-  it("ignores hidden ratings in the average", async () => {
-    const now = Math.floor(Date.now() / 1000);
-    await env.DB.prepare("INSERT INTO users (id, display_name, created_at) VALUES (?, ?, ?)")
-      .bind("github:a", "a", now).run();
-    await env.DB.prepare("INSERT INTO installs (user_id, plugin_id, installed_at) VALUES (?, ?, ?)")
-      .bind("github:a", "foo", now).run();
-    await env.DB.prepare(
-      `INSERT INTO ratings (user_id, plugin_id, stars, created_at, updated_at, hidden)
-       VALUES ('github:a', 'foo', 1, ?, ?, 1)`
-    ).bind(now, now).run();
-    const res = await SELF.fetch("https://test.local/stats");
-    const body = await res.json() as { plugins: Record<string, { rating: number; review_count: number }> };
-    expect(body.plugins["foo"]?.review_count ?? 0).toBe(0);
+    await env.DB.prepare("DELETE FROM installs").run();
+    const body = await (await SELF.fetch("https://test.local/stats")).json<{ plugins: Record<string, unknown> }>();
+    expect(body.plugins["foo"]).toBeUndefined();
   });
 
   it("includes per-theme like counts", async () => {
