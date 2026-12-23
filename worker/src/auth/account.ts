@@ -214,7 +214,7 @@ accountRoutes.get("/auth/export", requireAuth, async (c) => {
   if (!(await checkRateLimit(`export:${userId}`, 5, 3600))) throw tooMany("too many export requests");
   const db = c.env.DB;
   const all = <T>(r: { results?: T[] }) => r.results ?? [];
-  const [account, identities, sessions, installs, ratings, thumbs, comments, themeLikes, reports, itemReports, friendships, requestsIn, requestsOut, blocks, gameScores, gameMatches] = await Promise.all([
+  const [account, identities, sessions, installs, ratings, thumbs, comments, themeLikes, reports, itemReports, commentReports, friendships, requestsIn, requestsOut, blocks, gameScores, gameMatches] = await Promise.all([
     db.prepare("SELECT id, display_name, avatar_url, handle, status, created_at, last_seen_at FROM users WHERE id = ?").bind(userId).first(),
     db.prepare("SELECT provider, provider_user_id, provider_login, linked_at FROM identities WHERE user_id = ?").bind(userId).all(),
     // Timestamps only — never token_hash. See exclusion note above.
@@ -236,6 +236,7 @@ accountRoutes.get("/auth/export", requireAuth, async (c) => {
     db.prepare("SELECT id, rating_user_id, rating_plugin_id, reporter_user_id, reason, created_at, resolved_at, resolution FROM reports WHERE reporter_user_id = ?").bind(userId).all(),
     // Reports of marketplace items (0013) are yours too: "Download my data" includes every report you filed.
     db.prepare("SELECT id, item_kind, item_id, reason, created_at, resolved_at, resolution FROM item_reports WHERE reporter_user_id = ?").bind(userId).all(),
+    db.prepare("SELECT id, comment_id, reason, created_at, resolved_at, resolution FROM comment_reports WHERE reporter_user_id = ?").bind(userId).all(),
     db.prepare("SELECT user_low, user_high, created_at FROM friendships WHERE user_low = ? OR user_high = ?").bind(userId, userId).all(),
     db.prepare("SELECT id, from_user, created_at FROM friend_requests WHERE to_user = ?").bind(userId).all(),
     db.prepare("SELECT id, to_user, created_at FROM friend_requests WHERE from_user = ?").bind(userId).all(),
@@ -259,6 +260,7 @@ accountRoutes.get("/auth/export", requireAuth, async (c) => {
     theme_likes: all(themeLikes),
     reports: all(reports),
     item_reports: all(itemReports),
+    comment_reports: all(commentReports),
     friendships: all(friendships),
     friend_requests: { incoming: all(requestsIn), outgoing: all(requestsOut) },
     blocks: all(blocks),

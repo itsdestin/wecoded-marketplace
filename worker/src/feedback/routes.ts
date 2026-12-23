@@ -116,6 +116,18 @@ feedbackRoutes.post("/comments", requireAuth, async (c) => {
   return c.json({ ok: true, id, hidden: hidden === 1 });
 });
 
+// DELETE /comments/:id — take back your own comment (Q-10). A real delete, unlike the admin's hide: the person
+// who wrote the words asked for them to be gone. Its reports cascade away with it. Someone else's comment
+// answers exactly like a missing one.
+feedbackRoutes.delete("/comments/:id", requireAuth, async (c) => {
+  const userId = c.get("userId");
+  if (!(await checkRateLimit(`comment-delete:${userId}`, 60, 3600))) throw tooMany("too many requests");
+  const res = await c.env.DB.prepare("DELETE FROM comments WHERE id = ? AND user_id = ?")
+    .bind(c.req.param("id"), userId).run();
+  if (res.meta.changes === 0) throw notFound("comment not found");
+  return c.json({ ok: true });
+});
+
 // GET /comments/<id> → { comments, total } — public, newest first, LIMIT 50,
 // hidden excluded; `total` is the full visible count so the app can say when
 // the page is a cut. Wire names are user_login / user_avatar_url because
@@ -211,6 +223,8 @@ feedbackRoutes.get("/admin/comments", requireAuth, async (c) => {
 feedbackRoutes.delete("/admin/comments/:id", requireAuth, async (c) => {
   await requireAdminAccount(c);
   const res = await c.env.DB.prepare("UPDATE comments SET hidden = 1 WHERE id = ?").bind(c.req.param("id")).run();
+  // An admin's takedown outlives the reports: dismissing them later must not show the comment again.
+  await c.env.DB.prepare("UPDATE comment_reports SET hid_comment = 0 WHERE comment_id = ?").bind(c.req.param("id")).run();
   // changes === 0 means the caller's list was stale — say so rather than
   // claiming a success that never happened.
   if (res.meta.changes === 0) throw notFound("comment not found");

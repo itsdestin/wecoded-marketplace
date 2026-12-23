@@ -16,6 +16,7 @@ describe("schema", () => {
     expect(names).toContain("theme_likes");
     expect(names).toContain("reports");
     expect(names).toContain("item_reports");
+    expect(names).toContain("comment_reports");
     expect(names).toContain("thumbs");
     expect(names).toContain("comments");
     // Catalog tables (migration 0006) — the rows GET /catalog serves, the run

@@ -64,6 +64,19 @@ describe("GET /auth/export", () => {
     expect(body.comments.find((c) => c.id === "c2")!.hidden).toBe(1);
   });
 
+  it("carries the comment reports you filed", async () => {
+    const me = await createTestAccount();
+    const other = await createTestAccount();
+    await env.DB.batch([
+      env.DB.prepare("INSERT INTO comments (id, user_id, plugin_id, text, created_at) VALUES ('cx', ?, 'p1', 'words', 1)").bind(other.userId),
+      env.DB.prepare("INSERT INTO comment_reports (id, comment_id, reporter_user_id, reason, created_at) VALUES ('crx', 'cx', ?, 'spam', 1)").bind(me.userId),
+    ]);
+    const token = await issueTestSession(me);
+    const res = await SELF.fetch("https://test.local/auth/export", { headers: { Authorization: `Bearer ${token}` } });
+    const body = await res.json<{ comment_reports: unknown[] }>();
+    expect(body.comment_reports).toEqual([expect.objectContaining({ id: "crx", comment_id: "cx", reason: "spam" })]);
+  });
+
   it("carries stored star reviews and review reports, which no route writes any more", async () => {
     const me = await createTestAccount();
     const other = await createTestAccount();
