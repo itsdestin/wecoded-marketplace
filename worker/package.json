@@ -13,7 +13,7 @@
     "db:migrate:prod": "wrangler d1 migrations apply marketplace --remote"
   },
   "dependencies": {
-    "hono": "^4.13.16",
+    "hono": "^4.13.26",
     "partyserver": "^0.5.10"
   },
   "devDependencies": {
