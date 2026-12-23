@@ -50,6 +50,9 @@ interface IngestEntry {
   id?: string;
   deprecated?: boolean;
   publishedAt?: string;
+  updatedAt?: string;
+  sourceType?: string;
+  sourceSubdir?: string;
   catalog?: IngestCatalog;
   [k: string]: unknown;
 }
@@ -64,6 +67,17 @@ interface IngestEntry {
 // Key order matters for the write-skip: the STORED object is spread first, so an
 // unchanged row serialises to the same bytes it was stored as.
 const SCAN_RANK: Record<string, number> = { unchecked: 0, checked: 1, caution: 1 };
+
+// What says "these are the same files" for a listing: a page's content id, else its folder's git tree hash,
+// else (only when the plugin IS the whole repository) the commit. A commit of a shared repository moves for a
+// neighbour's change too, so it says nothing about this listing.
+function filesIdentity(e: IngestEntry): string | undefined {
+  const k = e.catalog ?? {};
+  const contentId = (k.page as { contentId?: unknown } | undefined)?.contentId;
+  if (typeof contentId === "string") return `page:${contentId}`;
+  if (typeof k.sourceTree === "string") return `tree:${k.sourceTree}`;
+  return e.sourceType === "url" && !e.sourceSubdir && k.sourceCommit ? `commit:${k.sourceCommit}` : undefined;
+}
 function mergeOntoStored(incoming: IngestEntry, storedJson: string | null, nowIso: string): IngestEntry {
   if (!storedJson) return incoming.publishedAt ? incoming : { ...incoming, publishedAt: nowIso };
   let stored: IngestEntry;
@@ -74,6 +88,8 @@ function mergeOntoStored(incoming: IngestEntry, storedJson: string | null, nowIs
   for (const k of ["license", "sourceCommit", "stars", "upstreamId"] as const) {
     if (a[k] === undefined && b[k] !== undefined) (merged as Record<string, unknown>)[k] = b[k];
   }
+  // A folder hash belongs to one commit. A row that states a new commit and no hash must not keep the old one.
+  if (a.sourceCommit !== undefined && a.sourceTree === undefined && a.sourceCommit !== b.sourceCommit) delete merged.sourceTree;
   // `b.scan &&` is not just a type guard: a higher stored rank can only come from a
   // stored scan that exists, so this can never skip a downgrade we meant to block.
   if (b.scan && (SCAN_RANK[a.scan?.status ?? "unchecked"] ?? 0) < (SCAN_RANK[b.scan.status ?? "unchecked"] ?? 0)) {
@@ -83,7 +99,11 @@ function mergeOntoStored(incoming: IngestEntry, storedJson: string | null, nowIs
     // old "checked" result, or the app would install code nobody scanned. Keeping the stored
     // commit also keeps the next run's skip key (<commit>:<rules>) different from upstream, so
     // the new commit is re-read rather than skipped forever.
-    if (b.sourceCommit !== undefined) merged.sourceCommit = b.sourceCommit;
+    if (b.sourceCommit !== undefined) {
+      merged.sourceCommit = b.sourceCommit;
+      if (b.sourceTree !== undefined) merged.sourceTree = b.sourceTree;
+      else delete merged.sourceTree;
+    }
   }
   if (!a.capabilities?.length && b.capabilities?.length) merged.capabilities = b.capabilities;
   // A RE-SCAN THAT FOUND NOTHING NEW IS NOT A CHANGE — keep the stored `checkedAt`.
@@ -110,6 +130,11 @@ function mergeOntoStored(incoming: IngestEntry, storedJson: string | null, nowIs
   }
   const out: IngestEntry = { ...stored, ...incoming, catalog: merged };
   if (!incoming.publishedAt && stored.publishedAt) out.publishedAt = stored.publishedAt;
+  // `updatedAt` = when this listing's own files last changed ("Recently updated"). Only a change between two
+  // identities of the same kind counts: a hash appearing for the first time is not news. It never moves on its
+  // own, so it cannot cost an unchanged catalog its cached copy.
+  const [was, is] = [filesIdentity(stored), filesIdentity(out)];
+  if (was && is && was !== is && was.split(":")[0] === is.split(":")[0]) out.updatedAt = nowIso;
   // A STAR COUNT ALONE IS NOT A CATALOG CHANGE — same failure as `checkedAt` above, a
   // different field. GET /catalog was snapshotted either side of one ingest run and
   // diffed field by field: 97 rows differed and the ONLY field that had moved was

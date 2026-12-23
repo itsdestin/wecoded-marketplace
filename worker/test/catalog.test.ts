@@ -478,3 +478,58 @@ describe("public pages in the catalog", () => {
     expect(stats.plugins[PAGE]?.installs).toBe(1);
   });
 });
+
+// WHY (marketplace complete §"Recently updated"): `updatedAt` is when a listing's own files last changed.
+// It is stamped here, from the folder's identity, so another plugin's commit in a shared repo never moves it.
+describe("updatedAt: when a listing's own files last changed", () => {
+  beforeEach(async () => {
+    for (const t of ["catalog_items", "catalog_runs"]) await env.DB.prepare(`DELETE FROM ${t}`).run();
+  });
+  const cat = (extra: Record<string, unknown>) => ({ itemType: "plugin", origin: { tier: "community" },
+    scan: { status: "checked", checkedAt: "2026-08-28T00:00:00Z", rules: "1" }, capabilities: [], ...extra });
+  const send = (extra: Record<string, unknown>, top: Record<string, unknown> = {}) =>
+    post("/admin/catalog/upsert", { source: "wecoded", run_id: "r", entries: [entry("u", { catalog: cat(extra), ...top })] });
+  const folder = { sourceType: "git-subdir", sourceSubdir: "plugins/u" };
+
+  it("is not set on first sight, then moves only when the folder does", async () => {
+    await send({ sourceTree: "t1", sourceCommit: "c1" }, folder);
+    expect((await stored("u")).updatedAt).toBeUndefined();
+    await send({ sourceTree: "t1", sourceCommit: "c2" }, folder);   // a neighbour's commit
+    expect((await stored("u")).updatedAt).toBeUndefined();
+    await send({ sourceTree: "t2", sourceCommit: "c3" }, folder);
+    const when = (await stored("u")).updatedAt as string;
+    expect(when).toMatch(/^\d{4}-\d{2}-\d{2}T/);
+    const res = await send({ sourceTree: "t2", sourceCommit: "c3" }, folder);
+    expect(await res.json()).toEqual({ ok: true, upserted: 0, unchanged: 1 });
+    expect((await stored("u")).updatedAt).toBe(when);
+  });
+
+  it("a folder hash appearing for the first time is not an update", async () => {
+    await send({ sourceCommit: "c1" }, folder);
+    await send({ sourceCommit: "c2", sourceTree: "t1" }, folder);
+    expect((await stored("u")).updatedAt).toBeUndefined();
+  });
+
+  it("a whole-repo plugin moves with its commit; a folder in a shared repo with no hash never does", async () => {
+    await send({ sourceCommit: "c1" });
+    await send({ sourceCommit: "c2" });
+    expect((await stored("u")).updatedAt).toBeDefined();
+    await env.DB.prepare("DELETE FROM catalog_items").run();
+    await send({ sourceCommit: "c1" }, folder);
+    await send({ sourceCommit: "c2" }, folder);
+    expect((await stored("u")).updatedAt).toBeUndefined();
+  });
+
+  it("the folder hash travels with its commit: an unread new commit keeps the old pair", async () => {
+    await send({ sourceTree: "t1", sourceCommit: "c1" }, folder);
+    await send({ sourceTree: "t2", sourceCommit: "c2", scan: { status: "unchecked" } }, folder);
+    expect((await stored("u")).catalog).toMatchObject({ sourceCommit: "c1", sourceTree: "t1" });
+    expect((await stored("u")).updatedAt).toBeUndefined();
+  });
+
+  it("a new commit sent without a folder hash drops the old commit's hash", async () => {
+    await send({ sourceTree: "t1", sourceCommit: "c1" }, folder);
+    await send({ sourceCommit: "c2" }, folder);
+    expect((await stored("u")).catalog.sourceTree).toBeUndefined();
+  });
+});

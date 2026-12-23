@@ -114,7 +114,9 @@ export async function fetchFiles(entry, sha, deps = {}) {
     const paths = under.filter((t) => t.type === "blob").map((t) => t.path.slice(prefix.length)).filter(wanted).slice(0, MAX_FILES);
     const files = [];
     for (const p of paths) files.push({ path: p, text: (await raw(repo.owner, repo.repo, sha, prefix + p)).slice(0, MAX_BYTES) });
-    return { ok: true, files, sha };
+    // The subfolder's own tree hash, from the listing just read: it moves only when this plugin's files do.
+    const folder = prefix ? tree.tree.find((t) => t.type === "tree" && t.path === prefix.slice(0, -1))?.sha : undefined;
+    return { ok: true, files, sha, tree: folder };
   } catch (e) {
     return { ok: false, files: [], error: String(e.message ?? e) };
   }
@@ -292,7 +294,7 @@ export async function normalise(index, files = fetchFiles, repo = repoFacts(), k
       source: isOurs ? "wecoded" : "anthropic",
       origin: isOurs ? "youcoded" : "verified",
       mirroredFrom: isOurs ? undefined : OFFICIAL,
-      license: facts.license, stars: facts.stars, sourceCommit, sourceTree: mine.tree,
+      license: facts.license, stars: facts.stars, sourceCommit, sourceTree: mine.tree ?? fetched.tree,
       author: e.author, repoUrl: e.repoUrl, tags: e.tags, category: e.category, lifeArea: e.lifeArea, audience: e.audience,
       version: e.version, publishedAt: e.publishedAt,
     };

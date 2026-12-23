@@ -286,3 +286,18 @@ test("an unsafe ref is never requested and falls back to the recorded sourceSha,
   assert.deepEqual(seen, ["recorded"]);
   assert.deepEqual(calls, ["/repos/a/b"]);
 });
+
+// WHY: in a shared repository every commit looks like a change to every plugin in it. The folder's own git
+// hash does not, and the listing already carries the commit, so the tree listing we read anyway gives both.
+test("a plugin in a subfolder is listed with that folder's own hash, members included", async () => {
+  const gh = async () => ({ tree: [
+    { type: "tree", path: "plugins", sha: "aaa" },
+    { type: "tree", path: "plugins/x", sha: "folderhash" },
+    { type: "blob", path: "plugins/x/scripts/a.sh" },
+  ] });
+  const entry = { id: "x", displayName: "X", sourceType: "git-subdir", sourceRef: "https://github.com/o/r.git",
+    sourceSubdir: "plugins/x", sourceMarketplace: "anthropic", components: { skills: ["s"] } };
+  const files = (e, sha) => fetchFiles(e, sha, { github: gh, githubRaw: async () => "" });
+  const { rows } = await normalise([entry], files, async () => ({ head: "c".repeat(40) }));
+  assert.deepEqual(rows.map((r) => r.catalog.sourceTree), ["folderhash", "folderhash"]);
+});
