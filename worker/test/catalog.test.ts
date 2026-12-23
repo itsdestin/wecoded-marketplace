@@ -401,3 +401,80 @@ describe("a star count is not a catalog change", () => {
     expect((await stored("starry")).catalog.stars).toBe(7);
   });
 });
+
+// Public pages (pages sharing task 22). A page's id is chosen by a stranger, so these pin: it cannot take over
+// another listing, pages stay out of the big catalog, they have their own version, and ratings/installs accept them.
+describe("public pages in the catalog", () => {
+  const PAGE = "money-3f9a2c";
+  const pageEntry = (id = PAGE, extra: Record<string, unknown> = {}) => entry(id, {
+    type: "page", sourceType: "page", sourceRef: `pages/${id}`,
+    catalog: { itemType: "page", origin: { tier: "community" }, scan: { status: "unchecked" }, capabilities: [], page: { contentId: "sha256:x" } },
+    ...extra,
+  });
+  const pagesVersion = async () => (await env.DB.prepare("SELECT version FROM catalog_meta WHERE id = 'pages'").first<{ version: number }>())?.version ?? 0;
+  beforeEach(async () => {
+    for (const t of ["catalog_items", "catalog_runs", "installs", "sessions", "identities", "users"]) await env.DB.prepare(`DELETE FROM ${t}`).run();
+    await env.DB.prepare("DELETE FROM catalog_meta WHERE id = 'pages'").run();
+  });
+
+  it("accepts the pages source and only page-shaped ids", async () => {
+    expect((await post("/admin/catalog/upsert", { source: "pages", run_id: "r1", entries: [pageEntry()] })).status).toBe(200);
+    expect((await post("/admin/catalog/upsert", { source: "pages", run_id: "r1", entries: [pageEntry("youcoded-inbox")] })).status).toBe(400);
+    expect((await post("/admin/catalog/upsert", { source: "pages", run_id: "r1", entries: [pageEntry("../x-aaaaaa")] })).status).toBe(400);
+  });
+
+  it("a page can never take over a plugin's row, and a plugin source can never take over a page", async () => {
+    await post("/admin/catalog/upsert", { source: "wecoded", run_id: "r1", entries: [entry("money-3f9a2c")] });
+    expect((await post("/admin/catalog/upsert", { source: "pages", run_id: "r2", entries: [pageEntry()] })).status).toBe(400);
+    expect((await stored("money-3f9a2c")).type).toBe("plugin");
+    await env.DB.prepare("DELETE FROM catalog_items").run();
+    await post("/admin/catalog/upsert", { source: "pages", run_id: "r3", entries: [pageEntry()] });
+    expect((await post("/admin/catalog/upsert", { source: "wecoded", run_id: "r4", entries: [entry("money-3f9a2c")] })).status).toBe(400);
+    expect((await stored("money-3f9a2c")).type).toBe("page");
+  });
+
+  it("keeps pages out of GET /catalog and serves them on GET /catalog/pages", async () => {
+    await post("/admin/catalog/upsert", { source: "wecoded", run_id: "r1", entries: [entry("plain")] });
+    await post("/admin/catalog/upsert", { source: "pages", run_id: "r2", entries: [pageEntry()] });
+    const big = await (await SELF.fetch("https://test.local/catalog")).json<{ entries: Array<{ id: string }> }>();
+    expect(big.entries.map((e) => e.id)).toEqual(["plain"]);
+    const res = await SELF.fetch("https://test.local/catalog/pages");
+    expect(res.status).toBe(200);
+    const pages = await res.json<{ entries: Array<{ id: string }> }>();
+    expect(pages.entries.map((e) => e.id)).toEqual([PAGE]);
+    // "pages" is a route, not a listing id, and the single-entry read still works for a page id.
+    expect((await SELF.fetch(`https://test.local/catalog/${PAGE}`)).status).toBe(200);
+  });
+
+  it("a page change moves only the pages version, so the big catalog's cached copy stays valid", async () => {
+    const before = await version();
+    await post("/admin/catalog/upsert", { source: "pages", run_id: "r1", entries: [pageEntry()] });
+    expect(await version()).toBe(before);
+    expect(await pagesVersion()).toBe(1);
+    // identical re-send writes nothing and keeps the ETag
+    await post("/admin/catalog/upsert", { source: "pages", run_id: "r2", entries: [pageEntry()] });
+    expect(await pagesVersion()).toBe(1);
+    const etag = (await SELF.fetch("https://test.local/catalog/pages")).headers.get("etag")!;
+    const again = await SELF.fetch("https://test.local/catalog/pages", { headers: { "If-None-Match": etag } });
+    expect(again.status).toBe(304);
+  });
+
+  it("retiring a page (the owner deleted its folder) removes it from the list", async () => {
+    await post("/admin/catalog/upsert", { source: "pages", run_id: "r1", entries: [pageEntry()] });
+    await post("/admin/catalog/finish", { source: "pages", run_id: "r2", retire: [PAGE] });
+    const pages = await (await SELF.fetch("https://test.local/catalog/pages")).json<{ entries: unknown[] }>();
+    expect(pages.entries).toEqual([]);
+  });
+
+  it("ratings-style id checks and install counts accept a page id", async () => {
+    await post("/admin/catalog/upsert", { source: "pages", run_id: "r1", entries: [pageEntry()] });
+    const account = await createTestAccount({ login: "pagefan" });
+    const token = await issueTestSession(account);
+    const inst = await SELF.fetch("https://test.local/installs", { method: "POST", headers: { "Content-Type": "application/json", Authorization: `Bearer ${token}` }, body: JSON.stringify({ plugin_id: PAGE }) });
+    expect(inst.status).toBe(200);
+    const unknown = await SELF.fetch("https://test.local/installs", { method: "POST", headers: { "Content-Type": "application/json", Authorization: `Bearer ${token}` }, body: JSON.stringify({ plugin_id: "nobody-aaaaaa" }) });
+    expect(unknown.status).toBe(400);
+    const stats = await (await SELF.fetch("https://test.local/stats")).json<{ plugins: Record<string, { installs: number }> }>();
+    expect(stats.plugins[PAGE]?.installs).toBe(1);
+  });
+});

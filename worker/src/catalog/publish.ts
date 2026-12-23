@@ -8,7 +8,9 @@ export type CatalogEnv = Pick<Env, "DB" | "CATALOG_KV">;
 const POINTER = "catalog:current";
 const KEEP = 2; // current + the one before it, so a bad publish rolls back by pointer
 
-// The catalog body, built from D1. This is the SAME function the route's fallback
+// The catalog body, built from D1. Public pages (source 'pages') are left out on purpose: they are served on
+// GET /catalog/pages with their own version, so an older app never meets a row kind it cannot draw.
+// This is the SAME function the route's fallback
 // uses, extracted so the served bytes and the published bytes can never drift.
 //
 // Keyset paging (`id > last`), never OFFSET: D1 bills rows SCANNED, and OFFSET
@@ -20,7 +22,7 @@ export async function buildCatalogBody(db: D1Database, generatedAt = 0): Promise
   let after = "";
   for (;;) {
     const { results } = await db
-      .prepare("SELECT id, entry_json FROM catalog_items WHERE deprecated = 0 AND id > ? ORDER BY id LIMIT 500")
+      .prepare("SELECT id, entry_json FROM catalog_items WHERE deprecated = 0 AND source != 'pages' AND id > ? ORDER BY id LIMIT 500")
       .bind(after).all<{ id: string; entry_json: string }>();
     for (const r of results) parts.push(r.entry_json);
     if (results.length < 500) break;

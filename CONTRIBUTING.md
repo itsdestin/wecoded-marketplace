@@ -44,6 +44,17 @@ also why this section exists.
 > status check that nobody must satisfy is a comment. See the branch-protection note in
 > `README.md`.
 
+## Publishing a Page
+
+Pages are not plugins and are not submitted like them. YouCoded opens the pull request for you (Share, then
+"Everyone, in the marketplace"); it adds exactly `pages/<id>/package.page` and `pages/<id>/meta.json` and nothing
+else. A check comments on the pull request and a maintainer merges it. By opening that pull request you certify
+the page under the Apache License 2.0, as for plugins (see below). Doing it by hand works the same way: two files,
+one id, `meta.json` as `scripts/pages/validate-package.mjs` derives it.
+
+The owner of a page is whoever first merged it. You remove your page by deleting its `pages/<id>/` folder in a
+pull request (the app deliberately has no remove button). Details: [`pages/README.md`](pages/README.md).
+
 ## License & Submission Terms
 
 This repository is licensed under the **Apache License, Version 2.0** — see [LICENSE](./LICENSE).

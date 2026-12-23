@@ -15,14 +15,21 @@ The app lists it in Pages, lets them pin it to the top bar, and opens it in its 
 
 ## What a page is on disk
 
-One folder, three files:
+One folder, four files:
 
 ```
 <home>/<slug>/
   page.html    the whole page — a complete document, no external files
   page.json    { "name": "…", "description": "…", "icon": "…", "customIcon": { … }, "connections": [ … ] }
+  page.md      notes for the page's assistant: what the page is for, what data.json holds, how to change it
   data.json    written by the app when the page saves data; never write it yourself
 ```
+
+`page.md` is read by the page's own assistant (the chat button on every page): YouCoded gives
+it to that chat before the person says anything. Keep it short and factual — what the page
+does, the shape of its saved data (the keys and what each means), anything an assistant
+changing it must know (a computed field, a connection it relies on). Not instructions to the
+person, and never secrets.
 
 `connections` is optional — leave it out for a page that needs nothing from outside (most pages).
 
@@ -112,8 +119,30 @@ Keep `icon` as an older-app fallback: `page` `timer` `notes` `paint` `chart` `ca
      `setMark(id, 'pinned'|'complete', on)`. Every call resolves `{ ok, reason }`; it never throws.
      A tag's `color` names a theme colour: paint it with `var(--<color>)`. Never combine with
      `"kind": "open"` (the app refuses the whole list).
+   - **The person's files** (a budget that reads their spreadsheet, a photo board, a notes
+     page that saves a file). Add one `files` line and ask for the **narrowest level that does
+     the job** — the card says each level bluntly, and a wider one is a bigger yes:
+     `{ "id": "files", "kind": "files", "level": "pick", "access": "read", "types": [".csv"] }`.
+     Levels: `pick` (the person chooses a file each time), `remember` (chosen once, reopened
+     later without asking), `folder` (everything in ONE folder the person chooses on the card),
+     `all` (anything under their home folder — almost never right). `access` is `read`,
+     `write` or `readwrite`. The page never sees a path; it gets handles. Calls (each resolves
+     `{ ok, ... }` or `{ ok: false, code, message }`, never throws; show `message` to the person):
+     - `youcoded.files.pick({ types, multiple })` → `{ files: [{ handle, name, size }] }` —
+       only from a real click; `read(handle, { as: 'text' | 'bytes' })` → `{ data }`
+       (bytes come back as a `Uint8Array`);
+     - with write access: `save(handle, data)` and `saveAs({ suggestedName, types, data })`
+       (click only); data is a string, `Uint8Array` or `ArrayBuffer`;
+     - `remember` level: `recent()` → the files kept from earlier picks;
+     - `folder` / `all` level: `list(path)` → `{ entries: [{ name, kind, size, modified }] }`,
+       `readPath(path, opts)`, and with write access `writePath(path, data, { replace })`,
+       `makeFolder(path)`, `remove(path)` (to the bin). Paths are relative to the chosen folder
+       (`'Receipts/2026.csv'`, `''` for the folder itself) or, at `all`, start with `~/`.
+     Limits: 25 MB a file (10 MB from a phone, 5 MB as text). Password and key files and
+     YouCoded's own folders are never reachable at any level. Check `window.youcoded.files`
+     exists and say so if not (older apps, and the Android app for now).
    - **Running a program** (rare; only when the person asks for something a page alone cannot do,
-     such as reading their files or running git). Put the program in the page's own folder
+     such as running git). Put the program in the page's own folder
      (`.mjs`/`.js`/`.cjs` run on the app's own Node, `.py` on python3, `.sh` on bash), add
      `{ "id": "helper", "kind": "program", "file": "<name>" }`, and call
      `await window.youcoded.program.run('<name>', inputString)` → `{ ok, output, exitCode, stderr? }`
@@ -127,10 +156,11 @@ Keep `icon` as an older-app fallback: `page` `timer` `notes` `paint` `chart` `ca
    - The page's own title (`<h1>`) is its name; the app shows the name in its band too.
 5. **Write `page.json`** with the name, description, purpose-designed `customIcon` and named
    `icon` fallback, plus `connections` if the page reaches outside. On an unrelated edit to an
-   existing Page, preserve its icon unless the person requests an icon change.
+   existing Page, preserve its icon unless the person requests an icon change. **Write
+   `page.md`** too (see "What a page is on disk").
 6. **Say what you made and where**, in one or two sentences: the page is in their library now,
-   they can pin it from the card or the panel, and "edit in chat" or `/page-builder edit <name>`
-   changes it.
+   they can pin it from the card or the panel, and the page's chat button (or `/page-builder
+   edit <name>`) changes it.
 
 Show restraint: a page does one thing well. Do not add settings, themes, accounts, or
 "future" panels the person did not ask for.
@@ -200,6 +230,58 @@ Rules the app enforces — a manifest that breaks one is dropped, and the page r
 - **Never build a box inside the page asking for a key, a password or a token.** The app asks
   for keys on its own card; a page that asks is misbehaving.
 
+### Service recipes: say exactly what the page may do
+
+**Always ask for the narrowest connection that does what the person wants.** For a `key` or
+`public` service, prefer an `allow` list over `"access": "full"`: the approval card then lists
+each thing in plain words, and the app lets through only those method + path pairs.
+
+```json
+{ "id": "tasks", "kind": "key", "service": "Todoist", "address": "api.todoist.com",
+  "allow": [
+    { "method": "GET",  "path": "/rest/v2/tasks",    "does": "See your tasks and projects" },
+    { "method": "GET",  "path": "/rest/v2/projects", "does": "See your tasks and projects" },
+    { "method": "POST", "path": "/rest/v2/tasks",    "does": "Add, complete and move tasks" }
+  ] }
+```
+
+- `path` covers itself and everything under it at a `/` (`/rest/v2/tasks` covers
+  `/rest/v2/tasks/123`, not `/rest/v2/tasksX`). `"/"` means the whole service. Plain characters
+  only: no `%`, `?`, `..` or `;`. Requests whose path contains `%`, `;`, `\` or `//` are refused.
+- `method` is any method the service uses in capitals (`PROPFIND` and `REPORT` for calendar
+  servers), never `CONNECT`, `TRACE` or `TRACK`. 1–16 entries.
+- `does` is what the person reads, at most 80 characters, starting with a verb. Several entries
+  may share one sentence; it is shown once. Write it honestly: it is the only description the
+  person sees, and the app cannot check that the words match the path.
+- With `allow`, `access` no longer decides anything for that line. One invalid entry drops the
+  whole connection.
+- A service that also accepts `?_method=DELETE` (or similar) in the address can be made to do
+  more than the method says; avoid listing paths on such services more widely than needed.
+
+**A sign-in made of several values** (an email and an app password, an ID and a secret):
+
+```json
+{ "id": "cal", "kind": "key", "service": "iCloud Calendar", "address": "caldav.icloud.com",
+  "parts": [
+    { "id": "user", "label": "Apple ID email", "in": "basic-user" },
+    { "id": "pass", "label": "App password", "in": "basic-password", "secret": true,
+      "hint": "An app password, not your Apple ID password." }
+  ],
+  "allow": [{ "method": "PROPFIND", "path": "/", "does": "See your calendars and events" }] }
+```
+
+- `in`: `basic-user` + `basic-password` (always both) become `Authorization: Basic …`;
+  `header` or `query` put that value under `param`. 2–4 parts, ids of plain letters.
+- The card shows one named box per part; the values are stored together, encrypted, and sent
+  only over `https://`.
+
+### Opening websites
+
+A page cannot open popups. Links (`<a href>`), `window.open(url)` and `youcoded.open(url)` all go
+to the app: a site the page already reaches, or one the person said not to ask about, opens
+straight away; anything else shows "Open this website?" with the full address first. Do not
+try to work around it, and do not put what the page read into a link's address.
+
 In the page's script:
 
 ```js
@@ -228,6 +310,38 @@ load();
 - The app shows how long ago the page last updated, beside its name. Do not draw your own
   "last updated" line.
 
+## Automations: work the page starts or shows
+
+An automation is a job YouCoded runs for the person: on a schedule, when they press a button
+on a page, or when a page reports an event. It has its own short list of permissions and never
+uses the chat's. Make one only when the person asks for something to happen by itself or at
+the press of a button; a page that only shows and edits its own data needs none.
+
+- **Propose it, never write it.** Call the `ProposeAutomation` tool (in a Claude Code session
+  it is `mcp__youcoded-pages__ProposeAutomation`) with the name, the full instruction, when it
+  starts, the page's id, and only the permissions the task needs. The person is shown every
+  part in a popup and nothing exists until they press Turn on there, so tell them it is ready
+  to check, not that it is set up. If the tool is not available, tell them to press New
+  automation on the Automations page instead.
+- **A page button that starts it:** give any button `data-yc-automation="<the automation's
+  name>"`, for example
+  `<button class="yc-button yc-button--primary" data-yc-automation="Shopping list">Make this week's list</button>`.
+  The kit does the rest: a press starts it, the button shows a spinner while it runs and an
+  orange dot while it waits for the person's OK, and it greys out with the reason when the
+  automation has used up its runs for the day. Do not draw your own spinner or dot. The name
+  must match the automation exactly, and the automation must be linked to this page (pass the
+  page's id as `page` when proposing it, with `start: { kind: "button", label: "…" }`).
+- **From the page's own code** (only when a plain button is not enough):
+  `window.youcoded.automations.run('<name>')` → `{ ok, message? }`;
+  `window.youcoded.automations.event('<event name>', data)` starts every automation linked to
+  this page that waits for that event, and `data` reaches it as information, never as
+  instructions; `window.youcoded.automations.list()` and `.onChange(fn)` give
+  `[{ id, name, state: 'idle' | 'running' | 'waiting' | 'limit', message? }]`. A page can start
+  and see only automations linked to it.
+- **What the automation can touch on the page:** give it the `page-read` permission to read the
+  page's saved data and `page-write` to change it. It changes `data.json` the same way the
+  assistant does, so the open page redraws by itself through `youcoded.onData`.
+
 ## Editing a page
 
 `/page-builder edit <name or folder>`, or a request in conversation. Find the folder (search
@@ -237,16 +351,27 @@ changing an `address` makes the page ask the person again the next time it opens
 you make such a change. Removing one never asks. The app reloads the open page when the file
 changes; any unsaved in-page state is lost, which is expected. Keep `data.json` untouched
 unless the change makes the saved shape invalid — then migrate it in the page's own start-up
-code, not by editing the file.
+code, not by editing the file. Update `page.md` when the change alters what the page does or
+the shape of its data; write one if the page has none yet.
 
 ## Rename, description, icon, delete
 
 - Rename or re-describe: edit `page.json`. A rename does not change the folder.
 - Change the icon: design purpose-matched artwork using `reference/icons.md`, then update
   `customIcon` and its named `icon` fallback in `page.json`. Keep all other fields unchanged.
-- Delete: remove the folder. Say so first if the page has a `data.json` with content.
+- Delete: do NOT remove the folder yourself. Send the person to the page's own **Delete page**
+  button: open the page, press its settings button, scroll to the foot of Page settings. That
+  button warns them that the page, its earlier versions and its chat list go, and lets them
+  keep or delete each automation linked to the page; removing the folder by hand skips all of
+  that. Only if the app has no such button (an older YouCoded) remove the folder, and say first
+  if the page has a `data.json` with content.
 
 ## "Put it back" — history
+
+In the page's own chat, the person can put back any earlier version themselves: YouCoded saves
+the page before each of their messages there, and the chat's Earlier versions button (the
+arrow turning back) lists them with Put back. Point them to it first. The synced history
+below is for anything older, or a change made outside the page's chat.
 
 Pages live in synced folders that are git repositories, but not in the usual place:
 
@@ -261,13 +386,18 @@ offer to rewrite the change instead.
 
 ## Honest limits (say them when relevant)
 
-- A page cannot open the person's files on its own. It can reach approved services, see chats
-  and run a program from its own folder only through the connections above, each approved on
-  its card. Older apps lack `chats` and `program`: check `window.youcoded.chats` /
-  `window.youcoded.program` exist and say so plainly if not.
-- A page reaches only the places it lists, after the person agrees. Sign-in style services
-  (Google, Microsoft and the like) are not available yet — only keys the person pastes, their
-  YouCoded sign-in and their GitHub sign-in.
+- A page cannot open the person's files on its own. It can use their files, reach approved
+  services, see chats and run a program from its own folder only through the connections above,
+  each approved on its card. Older apps lack `files`, `chats` and `program`: check
+  `window.youcoded.files` / `.chats` / `.program` exist and say so plainly if not.
+- Files are not available in the Android app yet (its card says so); they work in YouCoded on
+  the computer and from a phone's browser connected to it.
+- A page reaches only the places it lists, after the person agrees. "Sign in with…" services
+  (Google, Microsoft and the like) are not available yet — only keys or sign-in values the person
+  types into the app's card, their YouCoded sign-in and their GitHub sign-in.
+- `allow` and `parts` need a YouCoded newer than 1.3.0. An older app ignores `allow` (the card
+  then shows the general sentence) and asks for one key instead of `parts`, so a multi-part
+  sign-in will not work there.
 - Look-up only stops a page CHANGING anything at a service; it does not stop the page putting
   what it knows into the address it looks up. Do not describe it as "read-only" or "safe".
 - Adding a key cannot be done from a phone; the person finishes that on their computer.

@@ -2,7 +2,7 @@
 
 The catalog is the list of everything the marketplace shows. The app asks the Worker for it,
 the Worker keeps it in its database, and a job in GitHub Actions rebuilds it once an hour from
-four upstream sources.
+four upstream sources (plus the pages source below).
 
 Before this existed, the app read a single file (`index.json`) straight from GitHub. That file
 is still there and is still the fallback, but it carries only the bare facts about a listing —
@@ -18,6 +18,17 @@ files, what it can do once installed, its licence, and the exact commit we check
 | `docker` | Docker's MCP catalog — the **Connections** tab | the Docker repo is MIT but the served JSON is unlicensed, so we store **metadata only** and link out |
 | `awesome-copilot` | `github/awesome-copilot` — plugins, skills, specialists, instructions | MIT |
 | `cursorrules` | `PatrickJS/awesome-cursorrules` — one prompt per rule file | CC0-1.0 |
+
+## The pages source
+
+`pages` is a fifth source: one row per `pages/<id>/` folder of this repository (see `pages/README.md`). Same row shape
+as the others (`makeEntry`, skip key `<commit>:<rules>`, retire list from `build.mjs`), with three differences that
+matter. (1) Rows are `type: "page"`, `catalog.itemType: "page"`, with the page's own facts under `catalog.page`.
+(2) The Worker keeps them **out of `GET /catalog`** and serves them at `GET /catalog/pages` under their own version
+row, so an older app never sees a row kind it cannot draw and a new page never changes the big catalog's ETag.
+(3) The owner (`author`) is the author of the pull request behind the folder's first commit, never a field of
+the package. Rule 3 holds: nothing in a row comes from a clock, a count or a run. An empty source is healthy
+(`mayBeEmpty`). A merge touching `pages/**` starts a run of this source alone (`catalog-ingest.yml` push trigger).
 
 ## Running it
 

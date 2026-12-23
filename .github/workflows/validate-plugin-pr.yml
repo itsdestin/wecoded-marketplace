@@ -44,6 +44,9 @@ on:
       - '!skills/**'
       - '!themes/**'
       - '!integrations/**'
+      # WHY (pages sharing, 2026-12): a public page is not a plugin. A page-only merge must not rebuild the plugin
+      # index; the pages catalog is rebuilt by catalog-ingest.yml (its own push trigger on pages/**).
+      - '!pages/**'
       - '!.github/**'
 
 # WHY (code scanning, 2026-11): read-only unless a job asks for more. Jobs that write
