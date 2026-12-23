@@ -200,3 +200,14 @@ test("every comment the checker writes starts with the marker the app looks for"
   await runCheck(ok, "sam");
   assert.ok(ok.log.comments.every((c) => c.startsWith(CHECKER_MARKER)));
 });
+
+// WHY: a page and a plugin share one id space on the server. A merged page holding a plugin's id would make every
+// later pages upload fail, so the check says so before anyone merges it.
+test("a new page may not take the id of a marketplace listing", async () => {
+  const api = fakeApi();
+  api.listedIds = async () => new Set([ID]);
+  const r = await runCheck(api, "sam", { autoMerge: true });
+  assert.equal(r.merged, false);
+  assert.equal(api.log.merged.length, 0);
+  assert.match(api.log.comments[0], /already used/);
+});

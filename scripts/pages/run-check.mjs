@@ -8,6 +8,7 @@
 // always called with autoMerge false. The owner has not approved automatic merging (design 9.1 item 13 / the
 // first-real-page rule). Turning it on is a deliberate code change plus a workflow change, both reviewed, and
 // tests in scripts/pages/test/workflow.test.mjs fail until that is done on purpose.
+import fs from "node:fs";
 import { runCheck, PATH_RE } from "./check-pr.mjs";
 
 const REPO_RE = /^[A-Za-z0-9._-]{1,100}\/[A-Za-z0-9._-]{1,100}$/;
@@ -79,6 +80,8 @@ export function makeApi(ctx) {
       if (typeof owner !== "string" || !LOGIN_RE.test(owner)) throw new Error("base owner unreadable");
       return owner;
     },
+    // From the BASE checkout this file runs in, never from the pull request.
+    async listedIds() { return new Set(JSON.parse(fs.readFileSync(new URL("../../index.json", import.meta.url), "utf8")).map((e) => e.id)); },
     // HARD-DISABLED. See the header: nothing in this workflow may merge.
     async merge() { throw new Error("automatic merging is not enabled"); },
     async comment(text) { await call("POST", `/repos/${repo}/issues/${prNumber}/comments`, { body: text.slice(0, 4000) }); },

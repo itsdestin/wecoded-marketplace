@@ -70,7 +70,8 @@ export function checkPrFiles(files, author, base, opts = {}) {
  *   api.headSha(); api.listFiles(sha) -> {files, truncated}; api.tree(sha) -> [{path,mode,type}];
  *   api.blob(path, sha) -> Buffer (file contents at that sha, as DATA);
  *   api.baseOwners(id) -> login | null (null ONLY for a clean "no such page"; MUST throw on any other failure);
- *   api.merge(sha); api.comment(text); api.label(name).
+ *   api.merge(sha); api.comment(text); api.label(name);
+ *   api.listedIds() -> Set of marketplace listing ids (optional).
  * WHY every read is pinned to ONE sha captured once: otherwise an attacker can show the checker head A (bad),
  * force-push B (clean) for the reads, then push A back, and the merge pin still matches (review finding 3c, the
  * A->B->A case). The head is re-read before reading is trusted and again immediately before merging; any movement
@@ -96,6 +97,12 @@ export async function runCheck(api, author, opts = {}) {
   }
   const verdict = checkPrFiles(files, author, { owners }, { truncated, tree });
   if (!verdict.ok) return refuse(api, verdict.reason);
+  // WHY: pages and plugins share one id space on the server, which rejects a whole pages upload over one clash.
+  if (verdict.isNew) {
+    let taken;
+    try { taken = await api.listedIds?.(); } catch { return refuse(api, "could not check whether this page id is free"); }
+    if (taken?.has(verdict.id)) return refuse(api, "that id is already used by a marketplace listing");
+  }
 
   let pkgBytes, meta;
   try {
