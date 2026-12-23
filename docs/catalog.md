@@ -108,6 +108,11 @@ the other 245 would silently vanish from everyone's app. A long retire list is e
 broken scraper, not of 245 deletions. Override with `--allow-mass-retire` **only** for a real
 bulk removal.
 
+**Two fields the app reads that are not facts about today.** `updatedAt` is stamped by the Worker when a
+listing's own files change: a page's content id, a folder's git tree (`sourceTree`), or the commit for a plugin
+that is a whole repository. A commit to a shared repository does not move it. `catalog.basedOn` (`{id, version?}`)
+is what a plugin's own `plugin.json` says it was made from; the app names the parent from that id's listing.
+
 ## Changing the scanner
 
 `SCAN_RULES_VERSION` in `scripts/catalog/lib/capabilities.mjs` is half of the key used to

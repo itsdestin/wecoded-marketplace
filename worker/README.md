@@ -61,8 +61,17 @@ The app's Report button on an item's page posts `POST /reports/item` (`{item_kin
 
 ### Comments (marketplace overhaul)
 
-Comments have **no** user-facing Report button in v1 and therefore no report queue, so the
-recent-comments list *is* the queue:
+A person deletes their own with `DELETE /comments/<id>` (a real delete) and reports another's with
+`POST /reports/comment` (`{comment_id, reason?}`; no app buttons yet). Three different people reporting one
+comment hides it until an admin decides.
+
+1. Queue: `GET /admin/comment-reports` (open reports with the comment's words, oldest first). They are counted in the
+   same hourly alarm as item reports.
+2. Decide: `POST /admin/comment-reports/<id>/resolve` with `{"resolution": "removed"}` (hides it) or
+   `{"resolution": "dismissed"}` (shows it again if the reports hid it; reports cannot hide it a second time).
+   Either closes every open report on that comment.
+
+The recent-comments list catches what nobody reports:
 
 - `GET /admin/comments` — the 100 most recent visible comments, newest first. Add `?hidden=1`
   to see what has already been taken down, `?limit=` up to 500.
@@ -71,7 +80,7 @@ recent-comments list *is* the queue:
 
 Both need an admin GitHub identity, the same gate as the item-report queue. Hiding sets
 `hidden = 1` and **never deletes the row** — a mistaken takedown is reversible and the row is
-the only record the comment existed. **This is the only takedown path in v1.**
+the only record the comment existed.
 
 `POST /comments` runs the `llama-guard-3-8b` classifier; flagged text is
 stored with `hidden = 1` and never listed by `GET /comments/<id>`. Note the classifier
