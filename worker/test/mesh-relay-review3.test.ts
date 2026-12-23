@@ -62,8 +62,9 @@ describe("finding 6: a flood by one signer never refuses another signer's statem
     expect((await rosterRemove(conns[1]!, devices[0]!.dev)).h.op).toBe("ok");
     expect(await active(room)).toEqual([devices[1]!.dev, devices[2]!.dev].sort());
   });
-  it("the per-signer total is 256 (shared constant), so 16 signers can never fill an 8,128-entry log", () => {
-    expect(ROSTER_MAX_PER_SIGNER).toBe(256);
+  it("the per-signer total is such that every key a set can name writing all of it never fills an 8,128-entry log", () => {
+    expect(ROSTER_MAX_PER_SIGNER).toBe(135);
+    expect(MAX_KNOWN_KEYS).toBe(60);
     expect(MAX_KNOWN_KEYS * ROSTER_MAX_PER_SIGNER).toBeLessThan(8128);
   });
   it("X's hourly limit does not touch Y", async () => {
