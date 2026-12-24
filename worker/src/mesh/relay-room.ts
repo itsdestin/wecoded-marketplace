@@ -693,10 +693,12 @@ export class MeshRelayRoom {
     const g = this.q(`SELECT released_through FROM groups WHERE g=?`, h.g)[0];
     if (!g) return this.send(ws, { op: "frames-end", ...idf, g: h.g, more: false, empty: true });
     if (h.seq < Number(g.released_through)) return this.send(ws, { op: "gap", ...idf, g: h.g, through: Number(g.released_through) });
+    // WHY the app may ask for less: everything it is sent after this reply waits behind it on a slow link. The first frame always goes, so it cannot stall.
+    const page = isCount(h.max) ? Math.min(h.max, FETCH_PAGE_BYTES) : FETCH_PAGE_BYTES;
     let sent = 0, last = h.seq, more = false;
     for (const r of this.sql.exec(`SELECT seq, sz, b, w FROM frames WHERE g=? AND seq>? ORDER BY seq`, h.g, h.seq)) {
       const sz = Number(r.sz);
-      if (sent + sz > FETCH_PAGE_BYTES && sent > 0) { more = true; break; }
+      if (sent + sz > page && sent > 0) { more = true; break; }
       this.send(ws, { op: "frame", ...idf, g: h.g, seq: Number(r.seq), w: r.w === null || r.w === undefined ? null : String(r.w) }, new Uint8Array(r.b as ArrayBuffer));
       sent += sz; last = Number(r.seq);
     }

@@ -212,6 +212,17 @@ describe("three devices: live pass-through, held frames, catch-up, acknowledgeme
     expect(p2[p2.length - 1]!.h.more).toBe(false);
   });
 
+  it("sends a smaller page when the app asks for one, and always at least one frame", async () => {
+    const { devices, conns } = await makeSet(["a", "b"]);
+    const [a, b] = conns as [Conn, Conn];
+    for (let i = 1; i <= 4; i++) await a.call(holdHeader(devices[0]!, "chat:max", i) as any, bytesOf(100_000));
+    const page = async (id: string, extra: object) => { b.send({ op: "fetch-after", g: "chat:max", seq: 0, id, ...extra }); const got = await b.frames(id, 8000); return { seqs: got.filter((m) => m.h.op === "frame").map((m) => m.h.seq), more: got[got.length - 1]!.h.more }; };
+    expect(await page("m1", { max: 250_000 })).toEqual({ seqs: [1, 2], more: true });
+    expect(await page("m2", { max: 1 })).toEqual({ seqs: [1], more: true });
+    expect(await page("m3", { max: 1e12 })).toEqual({ seqs: [1, 2, 3, 4], more: false });
+    expect(await page("m4", { max: "lots" })).toEqual({ seqs: [1, 2, 3, 4], more: false });
+  });
+
   it("an acknowledgement cannot reach beyond what exists", async () => {
     const { devices, conns } = await makeSet(["a", "b"]);
     await conns[0]!.call(holdHeader(devices[0]!, "g1", 1) as any, bytesOf(10));
