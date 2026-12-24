@@ -1,6 +1,6 @@
 /// <reference types="vite/client" />
 import { env, createExecutionContext, waitOnExecutionContext, listDurableObjectIds } from "cloudflare:test";
-import { beforeEach, describe, expect, it } from "vitest";
+import { beforeEach, describe, expect, it, vi } from "vitest";
 import worker from "../src/index";
 import wranglerToml from "../wrangler.toml?raw";
 import { runInDurableObject } from "cloudflare:test";
@@ -57,6 +57,9 @@ async function dial(room: string, e = openEnv()): Promise<Response | Conn> {
 }
 
 beforeEach(async () => { await env.DB.prepare("DELETE FROM mesh_rooms").run(); await env.DB.prepare("DELETE FROM mesh_meets").run(); });
+
+// WHY not a fixed pause: an alarm that still sees a closing socket counts it as activity, and on a busy computer 30 ms was not enough
+const gone = (room: string) => vi.waitFor(async () => expect(await inRoom(room, (r: any) => r.state.getWebSockets().length)).toBe(0), { timeout: 5_000 });
 
 describe("public mode is off unless asked for", () => {
   it("the creation routes are plain 404s in off, allowlist and test-open mode, and when the flag is off", async () => {
@@ -278,7 +281,7 @@ describe("purge", () => {
     await new Promise((x) => setTimeout(x, 30));
     expect(await rowOf(d.room)).toMatchObject({ connected: 1 });
     c.ws.close(1000, "bye");
-    await new Promise((x) => setTimeout(x, 30));
+    await gone(d.room);
     // 6 days: still there. 8 days: erased.
     await inRoom(d.room, (r) => { const base = Date.now(); r.now = () => base + 6 * DAY_MS; });
     await inRoom(d.room, (r) => r.alarm());
@@ -295,7 +298,7 @@ describe("purge", () => {
     await env.DB.prepare("INSERT INTO mesh_rooms(room,created_at,last_seen,connected) VALUES(?,?,?,1)").bind(room, Date.now(), Date.now()).run();
     await inRoom(room, (r) => { r.mode = "open"; });
     for (const c of conns) c.ws.close(1000, "bye");
-    await new Promise((x) => setTimeout(x, 30));
+    await gone(room);
     await inRoom(room, (r) => { const base = Date.now(); r.now = () => base + 8 * DAY_MS; });
     await inRoom(room, (r) => r.alarm());
     expect((await inRoom(room, (r: any) => r.sql.exec("SELECT count(*) n FROM roster").one().n))).toBe(2);
