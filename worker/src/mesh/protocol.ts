@@ -98,6 +98,9 @@ export const RATE_MAX_MESSAGES = 300;
 export const RATE_MAX_HOLDS = 100;
 
 // ---- Close codes. 4005 follows shared/fill-protocol.ts (old app refused, "update your app"). ----
+/** A signed-in socket with no ping and no message for this long is not "on". The app pings every 20 s, so this is three missed pings and slack.
+ *  WHY not shorter: a 1 MiB message holds its own pings back while it uploads; the app itself gives up after 60 s of hearing nothing. */
+export const SILENT_SOCKET_MS = 70_000;
 export const CLOSE_NOT_AUTHED = 4001;       // sent something before proving who it is
 export const CLOSE_AUTH_FAILED = 4002;      // bad signature, not on the roster, stale challenge
 export const CLOSE_DEVICE_REMOVED = 4003;   // this device was removed from the set

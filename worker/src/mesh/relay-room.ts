@@ -21,7 +21,7 @@ import {
   CLOSE_RELAY_BUSY, CLOSE_SET_ERASED, CLOSE_TOO_FAST, CLOSE_TOO_LARGE, CLOSE_VERSION_REFUSED,
   ABANDON_MS, DEVICE_HEX, FETCH_PAGE_BYTES, GROUP_TTL_MS, KEY_HEX, MAX_DEVICES, MAX_FRAME_BYTES, MAX_GROUPS,
   MAX_MESSAGE_BYTES, MAX_REGISTERS, MAX_SESSIONS_PER_DEVICE, MAX_SOCKETS, MAX_UNAUTH_SOCKETS, MESH_MIN_PROTOCOL_VERSION,
-  MESH_PROTOCOL_VERSION, NEARLY_FULL_FRACTION, NONCE_HEX, OUT_WINDOW_BYTES, PRE_PAIR_CAP_BYTES, RATE_MAX_HOLDS,
+  MESH_PROTOCOL_VERSION, NEARLY_FULL_FRACTION, SILENT_SOCKET_MS, NONCE_HEX, OUT_WINDOW_BYTES, PRE_PAIR_CAP_BYTES, RATE_MAX_HOLDS,
   RATE_MAX_MESSAGES, RATE_WINDOW_MS, REGISTER_MAX_BYTES, ROOM_HEX, SESSION_HEX, SET_CAP_BYTES,
   CLOSE_MEET_ENDED, CLOSE_MEET_REFUSED, MEET_HEX, MEET_JOIN_DEADLINE_MS, MEET_LIFETIME_MS, MEET_MAX_GUEST_CONNECTS, MEET_MAX_MESSAGES,
   MEET_MAX_HOST_MESSAGE_BYTES, MEET_MAX_MESSAGE_BYTES, MEET_MAX_OPEN_PER_DEVICE, MEET_MAX_OPEN_PER_ROOM, MEET_MAX_SOCKETS, MEET_MAX_TOTAL_BYTES, MEET_OPENS_PER_DEVICE_HOUR, MEET_OPENS_PER_ROOM_HOUR, MEET_RATE_MAX_MESSAGES,
@@ -54,6 +54,8 @@ interface Att {
   issuedAt: number;
   ip: string;           // only for the set-creation limiter; dropped when auth completes
   lastBeat: number;     // highest beat number seen on this socket
+  seen?: number;        // when it last signed in or sent a message (pings are timed by the platform, not here)
+  gone?: boolean;       // judged silent: announced off and being closed; nothing more is taken from it or sent to it
   // ---- pairing meeting point sockets only (the same class serves both; a meeting object is named "meet:<id>") ----
   meet?: boolean;
   role?: "" | "host" | "guest"; // "" until meet-join
@@ -237,6 +239,7 @@ export class MeshRelayRoom {
     const stored = this.metaText("room");
     if (stored !== null && stored !== room) return new Response("bad request", { status: 400 });
 
+    this.reapSilent();
     // WHY sweep first: sockets that never answered their challenge would otherwise hold a slot.
     const now = this.now();
     const closing = new Set<WebSocket>();
@@ -246,6 +249,7 @@ export class MeshRelayRoom {
       // A socket that is already closing (or closed but not yet dropped from the list) holds no slot.
       if (w.readyState !== WebSocket.READY_STATE_OPEN) continue;
       const a = this.att(w);
+      if (a?.gone) continue;
       if (!a || (!a.authed && now - a.issuedAt > UNAUTH_DEADLINE_MS)) { this.close(w, CLOSE_AUTH_FAILED, "challenge expired"); closing.add(w); }
       else if (a.authed) authedCount++;
       else unauth.push({ ws: w, issuedAt: a.issuedAt });
@@ -290,10 +294,29 @@ export class MeshRelayRoom {
   }
   private authedSockets(): Array<{ ws: WebSocket; a: Att }> {
     const out: Array<{ ws: WebSocket; a: Att }> = [];
-    for (const ws of this.state.getWebSockets()) { const a = this.att(ws); if (a && a.authed) out.push({ ws, a }); }
+    for (const ws of this.state.getWebSockets()) { const a = this.att(ws); if (a && a.authed && !a.gone) out.push({ ws, a }); }
     return out;
   }
+  /** WHY judged only when somebody asks or a change is announced, never on a timer: a timer would wake, and bill, every idle room. A frozen or
+   *  sleeping computer keeps its connection open and the platform answers for us, so an open socket alone does not mean "on". */
+  private reapSilent(): void {
+    const now = this.now();
+    const silent: Array<{ ws: WebSocket; dev: string }> = [];
+    for (const { ws, a } of this.authedSockets()) {
+      const heard = Math.max(a.seen ?? a.issuedAt, this.state.getWebSocketAutoResponseTimestamp(ws)?.getTime() ?? 0);
+      if (now - heard <= SILENT_SOCKET_MS) continue;
+      // WHY all marked before any is announced: an announcement must not reach, or count, another silent one.
+      ws.serializeAttachment({ ...a, gone: true } satisfies Att);
+      silent.push({ ws, dev: a.dev });
+    }
+    for (const s of silent) {
+      // WHY closed: a device that wakes then reconnects and signs in afresh, which announces it "on".
+      this.close(s.ws, 1001, "silent");
+      this.announcePresence(s.dev, "off", s.ws);
+    }
+  }
   private onlineDevices(excluding?: WebSocket): string[] {
+    this.reapSilent();
     return [...new Set(this.authedSockets().filter((s) => s.ws !== excluding).map((s) => s.a.dev))];
   }
   private broadcast(header: object, opts: { exceptDev?: string; payload?: Uint8Array | null; toDev?: string } = {}): void {
@@ -339,8 +362,9 @@ export class MeshRelayRoom {
       if (this.flood(ws, this.recent, RATE_MAX_MESSAGES)) return this.close(ws, CLOSE_TOO_FAST, "too many messages");
       const m = unpackMessage(message);
       if (!m.ok) return this.close(ws, CLOSE_BAD_MESSAGE, "malformed message");
-      const a = this.att(ws);
+      let a = this.att(ws);
       if (!a) return this.close(ws, CLOSE_BAD_MESSAGE, "no connection state");
+      if (a.gone) return this.close(ws, 1001, "silent");
 
       if (!a.authed) {
         if (m.op !== "auth") return this.close(ws, CLOSE_NOT_AUTHED, "authenticate first");
@@ -350,6 +374,9 @@ export class MeshRelayRoom {
       // even if the close we sent has not landed yet (threat model R-5: "within one round trip").
       const row = this.q(`SELECT removed FROM roster WHERE dev=?`, a.dev)[0];
       if (!row || Number(row.removed) === 1) return this.close(ws, CLOSE_DEVICE_REMOVED, "device removed");
+
+      // WHY only every 10 s: the attachment is rewritten per message otherwise, and the limit is 70 s.
+      if (this.now() - (a.seen ?? 0) > 10_000) { a = { ...a, seen: this.now() }; ws.serializeAttachment(a satisfies Att); }
 
       const h = m.header;
       switch (m.op) {
@@ -389,7 +416,7 @@ export class MeshRelayRoom {
     const a = this.att(ws);
     this.close(ws, 1000, "closed");
     if (a?.meet === true) return await this.meetSocketGone(a);
-    if (a && a.authed) {
+    if (a && a.authed && !a.gone) {
       // WHY (finding 3): the last time a device was here counts as activity, so a device that stayed connected for
       // weeks and then left starts a fresh 90-day window instead of looking idle since its first connect.
       this.touchLastConnect();
@@ -480,13 +507,14 @@ export class MeshRelayRoom {
 
     // WHY on ANY sign-in (review M3): a set whose registry row was lost or never marked connected repairs it the next time any device signs in.
     if (this.mode === "open" && !this.reportedSignIn) { this.reportedSignIn = true; this.registry({ connected: true, paired: this.metaNum("paired") === 1 }); }
-    ws.serializeAttachment({ ...a, authed: true, dev, nonce: null, ip: "" } satisfies Att);
+    ws.serializeAttachment({ ...a, authed: true, dev, nonce: null, ip: "", seen: this.now() } satisfies Att);
     // Throttled: at most one write an hour, not one per reconnect (rows written are billed).
     const t = this.now();
     if (t - this.metaNum("last_connect", 0) > 3_600_000) this.metaSet("last_connect", t);
     await this.arm();
     this.send(ws, { op: "auth-result", r: "ok", created, usage: this.usage(), devices: this.activeDevices(), ...this.idOf(h) });
     this.ringUnread(ws, dev);
+    this.reapSilent();
     this.announcePresence(dev, "on");
   }
   /** Ring a device that has just signed in for each group that holds more than it has acknowledged, newest first: the doorbells it missed while it was away. WHY only groups it has acknowledged before: a
