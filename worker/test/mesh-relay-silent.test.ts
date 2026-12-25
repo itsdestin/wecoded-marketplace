@@ -48,6 +48,18 @@ describe("a silent device", () => {
     expect(changes(conns[0]!).filter((x) => x.startsWith(devices[1]!.dev)).slice(-1)).toEqual([`${devices[1]!.dev}:on`]);
   });
 
+  it("counts as last here when it was last heard, not when it was dropped", async () => {
+    const { room, conns } = await makeSet(["a", "b"]);
+    const day = 86_400_000;
+    const before = Date.now();
+    await inRoom(room, (r: any) => r.metaSet("last_connect", before - 2 * day));
+    await later(room, 30 * day);
+    await who(conns[0]!);
+    const last = await inRoom(room, (r: any) => r.metaNum("last_connect") as number);
+    expect(last).toBeGreaterThan(before - day);
+    expect(last).toBeLessThan(before + day);
+  });
+
   it("is judged when another device signs in, without anyone asking", async () => {
     const { room, devices, conns } = await makeSet(["a", "b"]);
     await later(room, SILENT_SOCKET_MS + 5_000);

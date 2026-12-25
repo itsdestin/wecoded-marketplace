@@ -302,13 +302,17 @@ export class MeshRelayRoom {
   private reapSilent(): void {
     const now = this.now();
     const silent: Array<{ ws: WebSocket; dev: string }> = [];
+    let lastHeard = 0;
     for (const { ws, a } of this.authedSockets()) {
       const heard = Math.max(a.seen ?? a.issuedAt, this.state.getWebSocketAutoResponseTimestamp(ws)?.getTime() ?? 0);
       if (now - heard <= SILENT_SOCKET_MS) continue;
       // WHY all marked before any is announced: an announcement must not reach, or count, another silent one.
       ws.serializeAttachment({ ...a, gone: true } satisfies Att);
       silent.push({ ws, dev: a.dev });
+      lastHeard = Math.max(lastHeard, heard);
     }
+    // WHY the time it was last heard: a dropped device was here then, not now (the 90-day erase counts from it).
+    if (silent.length) this.touchLastConnect(lastHeard);
     for (const s of silent) {
       // WHY closed: a device that wakes then reconnects and signs in afresh, which announces it "on".
       this.close(s.ws, 1001, "silent");
@@ -424,8 +428,7 @@ export class MeshRelayRoom {
     }
   }
   /** At most one write an hour (rows written are billed). */
-  private touchLastConnect(): void {
-    const t = this.now();
+  private touchLastConnect(t = this.now()): void {
     if (this.rosterRowCount() > 0 && t - this.metaNum("last_connect", 0) > 3_600_000) this.metaSet("last_connect", t);
   }
   async webSocketError(ws: WebSocket): Promise<void> { await this.webSocketClose(ws); }
