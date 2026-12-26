@@ -215,7 +215,7 @@ describe("purge", () => {
     expect(left).toBe(0);
   });
 
-  it("a PAIRED set keeps the 90-day rule (not erased at 8 days), and the erase keeps its device list and listing", async () => {
+  it("a PAIRED set keeps the 90-day rule (not erased at 8 days), then everything goes and its place is freed", async () => {
     const { room, devices, conns } = await makeSet(["a", "b"]);
     await env.DB.prepare("INSERT INTO mesh_rooms(room,created_at,last_seen,connected) VALUES(?,?,?,1)").bind(room, Date.now(), Date.now()).run();
     await inRoom(room, (r) => { r.mode = "open"; });
@@ -226,8 +226,8 @@ describe("purge", () => {
     expect((await inRoom(room, (r: any) => r.sql.exec("SELECT count(*) n FROM roster").one().n))).toBe(2);
     await inRoom(room, (r) => { const base = Date.now(); r.now = () => base + 91 * DAY_MS; });
     await inRoom(room, (r) => r.alarm());
-    expect((await inRoom(room, (r: any) => r.sql.exec("SELECT count(*) n FROM roster").one().n))).toBe(2);
-    expect(await rowOf(room)).toMatchObject({ bytes: 0 });
+    expect((await inRoom(room, (r: any) => r.sql.exec("SELECT count(*) n FROM roster").one().n))).toBe(0);
+    expect(await rowOf(room)).toBeNull();
     void devices;
   });
 
@@ -407,38 +407,39 @@ describe("M1: lockout levers", () => {
 describe("M2: the byte budget", () => {
   it("the arithmetic: every possible unpaired set together fits inside the byte ceiling, so unpaired sets alone can never exceed the budget", () => {
     expect(DEFAULT_MAX_SETS * PUBLIC_UNPAIRED_CAP_BYTES).toBeLessThanOrEqual(DEFAULT_MAX_BYTES);
-    expect(PUBLIC_UNPAIRED_CAP_BYTES).toBe(10 * 1024 * 1024);
+    expect(PUBLIC_UNPAIRED_CAP_BYTES).toBe(1024 * 1024);
+    expect(DEFAULT_MAX_SETS).toBe(100_000);
     expect(SET_CAP_BYTES).toBe(1024 * 1024 * 1024);            // the paired cap the app relies on is NOT lowered
     // about $20 a month at an ASSUMED $0.20 per GiB-month (price to be confirmed against the account)
     expect((DEFAULT_MAX_BYTES / 1024 ** 3) * 0.2).toBeCloseTo(20, 5);
   });
-  it("in public mode a set of one device holds at most 10 MiB; a paired set keeps the full cap", async () => {
+  it("in public mode a set of one device holds at most 1 MiB; a paired set keeps the full cap", async () => {
     const { room, devices, conns } = await makeSet(["a"]);
     await inRoom(room, (r) => { r.mode = "open"; });
     await liveSetRow(room, { connected: 1 });
-    const oneMb = 1_000_000;
+    const oneMb = 100_000;                                              // ten make the floor
     for (let i = 1; i <= 10; i++) expect((await conns[0]!.call(holdHeader(devices[0]!, "chat:1", i, undefined, { line: true }) as any, bytesOf(oneMb))).h.op).toBe("stored");
     const over = await conns[0]!.call(holdHeader(devices[0]!, "chat:1", 11, undefined, { line: true }) as any, bytesOf(oneMb));
     expect(over.h).toMatchObject({ op: "over-limit", why: "group" });     // the per-set cap, not a budget refusal
     expect(await inRoom(room, (r: any) => r.cap())).toBe(PUBLIC_UNPAIRED_CAP_BYTES);
-    expect((await rowOf(room)).bytes).toBeLessThanOrEqual(8 * 1024 * 1024); // at most one chunk reserved (the 11th frame asked for one)
+    expect((await rowOf(room)).bytes).toBe(0);                               // the floor needs no reservation
     const pairedCap = await makeSet(["p", "q"]);
     await inRoom(pairedCap.room, (r) => { r.mode = "open"; });
     expect(await inRoom(pairedCap.room, (r: any) => r.cap())).toBe(SET_CAP_BYTES);
   });
-  it("the first 10 MiB of every set is a FLOOR: with the relay full, a set under its floor still holds, a set above it is refused, the roster still gets through", async () => {
+  it("the first 1 MiB of every set is a FLOOR: with the relay full, a set under its floor still holds, a set above it is refused, the roster still gets through", async () => {
     const { room, devices, conns } = await makeSet(["a", "b"]);                      // paired: cap 1 GiB
     await inRoom(room, (r) => { r.mode = "open"; });
     await liveSetRow(room, { connected: 1 });
     await env.DB.prepare("INSERT INTO mesh_rooms(room,created_at,last_seen,connected,paired,bytes) VALUES(?,?,?,1,1,?)").bind("ee".repeat(32), Date.now(), Date.now(), 100 * 1024 ** 3).run(); // the budget is spent
     const a = devices[0]!;
-    for (let i = 1; i <= 10; i++) expect((await conns[0]!.call(holdHeader(a, "chat:1", i, undefined, { line: true }) as any, bytesOf(1_000_000))).h.op).toBe("stored"); // 10 MB, under the floor
-    const refused = await conns[0]!.call(holdHeader(a, "chat:1", 11, undefined, { line: true }) as any, bytesOf(1_000_000)); // 11 MB: above it
+    for (let i = 1; i <= 10; i++) expect((await conns[0]!.call(holdHeader(a, "chat:1", i, undefined, { line: true }) as any, bytesOf(100_000))).h.op).toBe("stored"); // 1 MB, under the floor
+    const refused = await conns[0]!.call(holdHeader(a, "chat:1", 11, undefined, { line: true }) as any, bytesOf(100_000)); // 1.1 MB: above it
     expect(refused.h).toMatchObject({ op: "over-limit", why: "set", fill: "full" });
     expect((await conns[0]!.call(holdHeader(a, "roster", 1, "b".repeat(32)) as any, bytesOf(100))).h.op).toBe("stored"); // roster: exempt up to 110%
     expect(Number((await env.DB.prepare("SELECT bytes FROM mesh_totals").first<any>()).bytes)).toBeLessThanOrEqual(110 * 1024 ** 3);
     await env.DB.prepare("UPDATE mesh_rooms SET bytes=0 WHERE room=?").bind("ee".repeat(32)).run();   // room frees up
-    expect((await conns[0]!.call(holdHeader(a, "chat:1", 12, undefined, { line: true }) as any, bytesOf(1_000_000))).h.op).toBe("stored");
+    expect((await conns[0]!.call(holdHeader(a, "chat:1", 12, undefined, { line: true }) as any, bytesOf(100_000))).h.op).toBe("stored");
   });
   it("BURST THEN SILENCE: a paired set uploads a lot and goes quiet; the registry total is right at once, and the trailing alarm gives it all back with no later message", async () => {
     const { room, devices, conns } = await makeSet(["a", "b"]);
@@ -679,7 +680,7 @@ const pairedOpenSet = async (names = ["a", "b"]) => {
   return set;
 };
 /** Put a set just over its free floor so the NEXT hold needs a reservation. */
-const fillToFloor = async (set: { devices: Device[]; conns: Conn[] }, g = "chat:1") => { for (let i = 1; i <= 10; i++) await set.conns[0]!.call(holdHeader(set.devices[0]!, g, i, undefined, { line: true }) as any, bytesOf(1_000_000)); };
+const fillToFloor = async (set: { devices: Device[]; conns: Conn[] }, g = "chat:1") => { for (let i = 1; i <= 10; i++) await set.conns[0]!.call(holdHeader(set.devices[0]!, g, i, undefined, { line: true }) as any, bytesOf(100_000)); };
 const roomBytes = async (room: string) => (await rowOf(room)).bytes as number;
 const totalBytes = async () => Number((await env.DB.prepare("SELECT bytes FROM mesh_totals").first<any>()).bytes);
 
@@ -854,8 +855,8 @@ describe("fourth pass: the lock", () => {
 describe("fifth pass: nothing released before a reservation, bounded calls, late commits healed, no write per message", () => {
   it("S-A: when the reservation is refused, NOTHING was released or created in pass one (no chat line lost, no group row, no announcement)", async () => {
     const set = await pairedOpenSet();
-    await inRoom(set.room, (r) => { r.limits.setCap = 10_500_000; });
-    await fillToFloor(set, "chat:1");                                                    // 10 MB in chat:1
+    await inRoom(set.room, (r) => { r.limits.setCap = 1_050_000; });
+    await fillToFloor(set, "chat:1");                                                    // 1 MB in chat:1
     await env.DB.prepare("INSERT INTO mesh_rooms(room,created_at,last_seen,connected,paired,bytes) VALUES(?,?,?,1,1,?)").bind("bb".repeat(32), Date.now(), Date.now(), 100 * 1024 ** 3).run();
     const before = await inRoom(set.room, (r: any) => ({ total: r.totalBytes(), groups: r.sql.exec("SELECT count(*) n FROM groups").one().n, frames: r.sql.exec("SELECT count(*) n FROM frames").one().n }));
     const heard: string[] = [];
@@ -869,7 +870,7 @@ describe("fifth pass: nothing released before a reservation, bounded calls, late
   });
   it("S-A: once the reservation is granted the same hold releases what it must and stores", async () => {
     const set = await pairedOpenSet();
-    await inRoom(set.room, (r) => { r.limits.setCap = 10_500_000; });
+    await inRoom(set.room, (r) => { r.limits.setCap = 1_050_000; });
     await fillToFloor(set, "chat:1");
     const r = await set.conns[0]!.call(holdHeader(set.devices[0]!, "chat:2", 11, undefined, { line: true }) as any, bytesOf(1_000_000));
     expect(r.h.op).toBe("stored");
@@ -924,7 +925,7 @@ describe("fifth pass: nothing released before a reservation, bounded calls, late
     await fillToFloor(set);
     await set.conns[0]!.call(holdHeader(set.devices[0]!, "chat:1", 11, undefined, { line: true }) as any, bytesOf(1_000_000));   // reserves one chunk
     // free a little (less than a chunk), leaving a remainder
-    await inRoom(set.room, (r: any) => { r.sql.exec("DELETE FROM frames WHERE seq>9"); r.sql.exec("UPDATE groups SET bytes=bytes-2000000"); r.metaSet("total_bytes", 8_000_000); });
+    await inRoom(set.room, (r: any) => { r.sql.exec("DELETE FROM frames WHERE seq>9"); r.sql.exec("UPDATE groups SET bytes=bytes-1200000"); r.metaSet("total_bytes", 800_000); });
     await set.conns[0]!.call({ op: "presence" });                                         // first message after: records the due time once
     const writes: string[] = [];
     await inRoom(set.room, (r: any) => { const orig = r.metaSet.bind(r); r.metaSet = (k: string, v: any) => { writes.push(k); return orig(k, v); }; });

@@ -42,12 +42,12 @@ describe("F-2: an idle erase does not let a REMOVED first device re-create the r
     await inRoom(room, (r) => { const base = Date.now(); r.now = () => base + 91 * 86_400_000; });
     await runDurableObjectAlarm(stubFor(room));
   };
-  it("the first device, removed by B, is refused after the 90-day erase (threat model R-6)", async () => {
+  it("the first device, removed by B, is turned away after the 90-day erase (threat model R-6)", async () => {
     const { room, devices, conns } = await makeSet(["A", "B"]);
     expect((await rosterRemove(conns[1]!, devices[0]!.dev)).h.op).toBe("ok");
     await idleErase(room, conns);
     const back = await Conn.open(room);
-    expect((await back.auth(devices[0]!, { firstDevice: true })).h.r).toBe("removed");
+    expect((await back.waitClosed()).code).toBe(4004);
   });
   it("a first device that was never removed can still start the set again after the idle erase", async () => {
     const { room, devices, conns } = await makeSet(["A"]);

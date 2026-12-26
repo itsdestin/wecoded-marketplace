@@ -3,8 +3,8 @@
 import { env, createExecutionContext, waitOnExecutionContext, runDurableObjectAlarm } from "cloudflare:test";
 import { describe, expect, it, vi } from "vitest";
 import worker from "../src/index";
-import { Conn, bytesOf, holdHeader, inRoom, makeSet, newDevice, rosterRemove, sign, stubFor, type Device } from "./mesh-helpers";
-import { DAY_MS, SET_CAP_BYTES } from "../src/mesh/protocol";
+import { Conn, bytesOf, holdHeader, inRoom, makeSet, newDevice, sign, stubFor, type Device } from "./mesh-helpers";
+import { CLOSE_SET_ERASED, DAY_MS, SET_CAP_BYTES } from "../src/mesh/protocol";
 
 const bytes = async (c: Conn) => ((await c.call({ op: "presence" })), await inRoom(c.room, (r: any) => r.totalBytes()));
 const fetch = async (c: Conn, g: string, seq: number) => { const id = `f${Math.random()}`; c.send({ op: "fetch-after", g, seq, id }); return c.frames(id); };
@@ -36,6 +36,15 @@ describe("delivery", () => {
     expect(await bytes(a)).toBe(0);
   });
 
+  it("a read says how far the relay has heard this device received, so a lost acknowledgement can be sent again", async () => {
+    const { devices, conns } = await makeSet(["a", "b"]);
+    const [a, b] = conns as [Conn, Conn];
+    await a.call(holdHeader(devices[0]!, "chat", 1, undefined, { line: true }) as any, bytesOf(100));
+    expect((await fetch(b, "chat", 1)).at(-1)!.h.had).toBe(0);
+    await b.call({ op: "received", g: "chat", through: 1 });
+    expect((await fetch(b, "chat", 1)).at(-1)!.h.had).toBe(1);
+  });
+
   it("a device is never sent, or rung for, its own messages", async () => {
     const { room, devices, conns } = await makeSet(["a", "b"]);
     const [a, b] = conns as [Conn, Conn];
@@ -57,34 +66,40 @@ describe("the 90-day erase of a paired set", () => {
     await inRoom(room, (r) => { r.now = () => Date.now() + 91 * DAY_MS; });
     expect(await runDurableObjectAlarm(stubFor(room))).toBe(true);
     await inRoom(room, (r) => { r.now = () => Date.now(); });
-    expect(await inRoom(room, (r: any) => r.q("SELECT * FROM senders").length)).toBe(0);   // the erase did run
   };
 
-  it("drops everything held but keeps the device list and the numbering, so a device's read position stays true", async () => {
+  it("deletes everything, and every device that comes back is told the set is gone", async () => {
     const { room, devices, conns } = await makeSet(["a", "b"]);
     await conns[0]!.call(holdHeader(devices[0]!, "chat", 1, undefined, { line: true }) as any, bytesOf(400));
-    await conns[0]!.call(holdHeader(devices[0]!, "chat", 2, undefined, { line: true }) as any, bytesOf(400));
     await idle(room, conns);
-    const b = await Conn.open(room);
-    expect((await b.auth(devices[1]!)).h).toMatchObject({ r: "ok", usage: { bytes: 0, paired: true } });
-    const a = await Conn.open(room);
-    expect((await a.auth(devices[0]!)).h.r).toBe("ok");
-    expect((await a.call(holdHeader(devices[0]!, "chat", 3, "c".repeat(32), { line: true }) as any, bytesOf(10))).h).toMatchObject({ op: "stored", seq: 3 });
-    const got = await fetch(b, "chat", 2);
-    expect(got[0]!.h).toMatchObject({ op: "frame", seq: 3 });
+    expect(await inRoom(room, (r: any) => [r.rosterRowCount(), r.totalBytes(), r.q("SELECT * FROM groups").length])).toEqual([0, 0, 0]);
+    for (const _ of devices) expect((await (await Conn.open(room)).waitClosed()).code).toBe(CLOSE_SET_ERASED);
   });
 
-  it("a set whose first device was removed reopens for the others", async () => {
-    const { room, devices, conns } = await makeSet(["a", "b", "c"]);
-    expect((await rosterRemove(conns[1]!, devices[0]!.dev)).h.op).toBe("ok");
-    await conns[1]!.call(holdHeader(devices[1]!, "chat", 1, undefined, { line: true }) as any, bytesOf(400));
+  it("a set of one leaves no marker: its device may simply start it again", async () => {
+    const { room, devices, conns } = await makeSet(["a"]);
     await idle(room, conns);
-    expect(await inRoom(room, (r: any) => r.totalBytes())).toBe(0);
-    const c = await Conn.open(room);
-    const cr = await c.auth(devices[2]!); console.log("CR", JSON.stringify(cr.h));
-    expect(cr.h.r).toBe("ok");
-    const gone = await Conn.open(room);
-    expect((await gone.auth(devices[0]!, { firstDevice: true })).h.r).toBe("removed");
+    const back = await Conn.open(room);
+    expect((await back.auth(devices[0]!, { firstDevice: true })).h.r).toBe("ok");
+  });
+
+  it("in public mode the set slot is freed, only the room hash is kept, and neither a device nor a new registration gets in", async () => {
+    const { room, devices, conns } = await makeSet(["a", "b"]);
+    await env.DB.prepare("INSERT INTO mesh_rooms(room,created_at,last_seen,connected,paired) VALUES(?,?,?,1,1)").bind(room, Date.now(), Date.now()).run();
+    await inRoom(room, (r) => { r.mode = "open"; });
+    await idle(room, conns);
+    expect(await env.DB.prepare("SELECT * FROM mesh_rooms WHERE room=?").bind(room).first()).toBeNull();
+    expect(await env.DB.prepare("SELECT * FROM mesh_erased WHERE room=?").bind(room).first()).toEqual({ room });
+    const ok = { limit: async () => ({ success: true }) };
+    const e = { ...env, MESH_RELAY_MODE: "open", MESH_CHALLENGE_SECRET: "test-only-mesh-challenge-secret", MESH_RATE_LIMITER: ok, MESH_CREATE_LIMITER: ok } as any;
+    const proof = `${devices[0]!.signKey}.${await sign(devices[0]!, new TextEncoder().encode(`youcoded-mesh/v1/relay-create\0test.local\0${room}`))}`;
+    for (const extra of [{}, { "Mesh-Create": proof }]) {
+      const ctx = createExecutionContext();
+      const res = await worker.fetch(new Request(`https://test.local/mesh/relay/${room}?v=1`, { headers: { Upgrade: "websocket", ...extra } }), e, ctx);
+      await waitOnExecutionContext(ctx);
+      expect((await new Conn(res.webSocket!, room).waitClosed()).code).toBe(CLOSE_SET_ERASED);
+    }
+    expect(await env.DB.prepare("SELECT * FROM mesh_rooms WHERE room=?").bind(room).first()).toBeNull();
   });
 });
 

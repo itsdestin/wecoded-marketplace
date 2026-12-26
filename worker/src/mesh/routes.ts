@@ -10,9 +10,10 @@
 // middleware would try to add headers to a WebSocket (101) response, which is immutable.
 import type { Env } from "../types";
 import { registerFromUpgrade } from "./create";
+import { wasErased } from "./registry";
 import { meetLive, touchRegistered } from "./registry";
 import { meshCount } from "./metrics";
-import { CLOSE_VERSION_REFUSED, MEET_HEX, MESH_MIN_PROTOCOL_VERSION, MESH_PROTOCOL_VERSION, ROOM_HEX, isHex } from "./protocol";
+import { CLOSE_SET_ERASED, CLOSE_VERSION_REFUSED, MEET_HEX, MESH_MIN_PROTOCOL_VERSION, MESH_PROTOCOL_VERSION, ROOM_HEX, isHex } from "./protocol";
 
 const PATH = /^\/mesh\/relay\/([^/]+)$/;
 
@@ -154,6 +155,7 @@ export async function handleMeshRelayRequest(req: Request, env: Env): Promise<Re
   // Public mode keys on the /64 (addressKey); the earlier modes keep the full address, exactly as before.
   const ip = mode === "open" ? addressKey(req.headers.get("CF-Connecting-IP")) : (req.headers.get("CF-Connecting-IP") ?? "");
   let unlisted = false;
+  let erased = false;
   if (mode === "open") {
     // Public mode: the per-address limit comes FIRST (it answers the same for every room, so it reveals nothing), so a flood of
     // guessed room ids cannot become a flood of database reads. Then the registry decides: an unlisted room is a plain 404 and
@@ -164,7 +166,11 @@ export async function handleMeshRelayRequest(req: Request, env: Env): Promise<Re
     const isListed = await listed(env, room);
     if (isListed === "unavailable") { meshCount(env, "refusal", "unavailable"); return new Response("relay unavailable", { status: 503 }); }
     unlisted = !isListed;
-    if (unlisted && !req.headers.get("Mesh-Create")) return null;
+    // A paired set erased for idleness: "gone" to its devices and to a registration alike, without touching any object.
+    if (unlisted) {
+      try { erased = await wasErased(env, room); } catch { return new Response("relay unavailable", { status: 503 }); }
+    }
+    if (unlisted && !erased && !req.headers.get("Mesh-Create")) return null;
   } else if (!roomAllowed(env, room)) return null;
   if (req.method !== "GET" || req.headers.get("Upgrade")?.toLowerCase() !== "websocket") {
     return new Response("expected a websocket upgrade", { status: 426 });
@@ -175,11 +181,7 @@ export async function handleMeshRelayRequest(req: Request, env: Env): Promise<Re
   const vRaw = url.searchParams.get("v");
   const v = vRaw !== null && /^\d{1,6}$/.test(vRaw) ? Number(vRaw) : NaN;
   if (!(v >= MESH_MIN_PROTOCOL_VERSION && v <= MESH_PROTOCOL_VERSION)) {
-    const pair = new WebSocketPair();
-    const [client, server] = Object.values(pair) as [WebSocket, WebSocket];
-    server.accept();
-    server.close(CLOSE_VERSION_REFUSED, "This app and the relay speak different versions. Update YouCoded.");
-    return new Response(null, { status: 101, webSocket: client });
+    return closedSocket(CLOSE_VERSION_REFUSED, "This app and the relay speak different versions. Update YouCoded.");
   }
 
   // Per-address limit on EVERY upgrade, before any object is created or woken (finding 4). Unlisted rooms never get here.
@@ -191,6 +193,7 @@ export async function handleMeshRelayRequest(req: Request, env: Env): Promise<Re
     meshCount(env, "connection");
   }
 
+  if (erased) return closedSocket(CLOSE_SET_ERASED, "set erased");
   if (unlisted) {
     const refused = await registerFromUpgrade(req, env, room);
     if (refused) return refused;
@@ -205,6 +208,14 @@ export async function handleMeshRelayRequest(req: Request, env: Env): Promise<Re
   // Used only for the per-address set-creation limit and then discarded from the socket's state.
   fwd.headers.set("X-Mesh-Ip", req.headers.get("CF-Connecting-IP") ?? "");
   return stub.fetch(fwd);
+}
+
+/** A socket that is accepted only to say why it is closed (a browser-style client cannot read an HTTP refusal). */
+export function closedSocket(code: number, reason: string): Response {
+  const [client, server] = Object.values(new WebSocketPair()) as [WebSocket, WebSocket];
+  server.accept();
+  server.close(code, reason);
+  return new Response(null, { status: 101, webSocket: client });
 }
 
 const MEET_PATH = /^\/mesh\/meet\/([^/]+)$/;

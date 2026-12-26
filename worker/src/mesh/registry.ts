@@ -5,14 +5,14 @@
 //
 // ---- THE MONEY ARITHMETIC (public mode), second review. PRICE IS UNCONFIRMED: assumed $0.20 per GiB-month of Durable Object SQLite storage (the
 //      design's own "100 GB is about $20 a month" uses it); confirm against the account's plan before switching on.
-//   Defaults: 10,000 sets, a 100 GiB byte budget, a free floor of 10 MiB per set, 8 MiB reservation chunks.
-//   HOW BYTES ARE COUNTED: a set stores the first 10 MiB (PUBLIC_UNPAIRED_CAP_BYTES, the "floor") without asking anyone. Every byte above the floor
+//   Defaults: 100,000 sets, a 100 GiB byte budget, a free floor of 1 MiB per set, 8 MiB reservation chunks.
+//   HOW BYTES ARE COUNTED: a set stores the first 1 MiB (PUBLIC_UNPAIRED_CAP_BYTES, the "floor") without asking anyone. Every byte above the floor
 //      must first be RESERVED from the relay-wide budget, in 8 MiB chunks, atomically (`reserveBytes`: the registry total is checked and raised in
 //      one statement). A set reserves BEFORE it stores and gives back only AFTER bytes are freed (whole chunks at once, anything left by a trailing
 //      alarm 10 minutes later), so the registry total is never behind the truth, even when a set uploads and then goes silent.
 //   THEREFORE (a hard bound, not an estimate):  stored bytes <= reserved bytes + sets x floor.
 //      reserved bytes <= 100 GiB budget, plus the roster-exempt overshoot below.
-//      sets x floor   <= 10,000 x 10 MiB = 97.7 GiB.
+//      sets x floor   <= 100,000 x 1 MiB = 97.7 GiB.
 //   ROSTER-EXEMPT BYTES: a device-removal frame (roster group) may reserve past the budget, but only up to 110% of it (EXEMPT_CEILING_FACTOR), so a
 //      removal of a lost phone still gets through when the relay is full, and an attacker still cannot push the total further. Overshoot <= 10 GiB.
 //   WORST CASE TOTAL = 100 GiB + 10 GiB + 97.7 GiB = 207.7 GiB, about $41.5 a month at the unconfirmed $0.20. (Unpaired sets alone: at most 97.7 GiB,
@@ -30,7 +30,7 @@ export const UNCONNECTED_TTL_MS = 60 * 60_000;
 /** last_seen is written at most this often per room (rows written are billed). */
 export const LAST_SEEN_THROTTLE_MS = 60 * 60_000;
 /** What an unpaired set may hold at the public relay (see the arithmetic above). */
-export const PUBLIC_UNPAIRED_CAP_BYTES = 10 * 1024 * 1024;
+export const PUBLIC_UNPAIRED_CAP_BYTES = 1024 * 1024;
 /** Byte reservations are taken in chunks this big (one registry write per chunk, not per frame). */
 export const RESERVE_CHUNK_BYTES = 8 * 1024 * 1024;
 /** Roster-group holds may reserve up to this multiple of the byte budget (see the arithmetic above). */
@@ -43,9 +43,9 @@ export const RESERVED_LANE_SHARE = 0.25;
 /** A sweep row whose object could not be asked waits this long before it is asked again, so failing rows cannot starve the rest (S6). */
 export const SWEEP_BACKOFF_MS = 3 * 60 * 60_000;
 
-export const DEFAULT_MAX_SETS = 10_000;
+export const DEFAULT_MAX_SETS = 100_000;
 export const DEFAULT_MAX_BYTES = 100 * 1024 * 1024 * 1024;
-/** New sets per hour, whole relay. WHY 120: filling 10,000 sets then takes about 3.5 days (the alarm fires at 80% of this long before), while an
+/** New sets per hour, whole relay. WHY 120: filling 100,000 sets then takes about 35 days (the alarm fires at 80% of this long before), while an
  *  honest launch day of 120 new sets an hour is far above any real adoption rate. */
 export const DEFAULT_MAX_CREATES_PER_HOUR = 120;
 
@@ -167,6 +167,14 @@ export async function reportRoom(env: Db, room: string, f: { connected?: boolean
 
 export async function forgetRoom(env: Db, room: string): Promise<void> {
   try { await env.DB.prepare("DELETE FROM mesh_rooms WHERE room=?").bind(room).run(); } catch { /* the sweep removes it later */ }
+}
+
+// ---- erased paired sets (WHY only the hash: nothing else about the set is kept)
+export async function markErased(env: Db, room: string): Promise<void> {
+  await env.DB.prepare("INSERT OR IGNORE INTO mesh_erased(room) VALUES(?)").bind(room).run();
+}
+export async function wasErased(env: Db, room: string): Promise<boolean> {
+  return !!(await env.DB.prepare("SELECT 1 AS x FROM mesh_erased WHERE room=?").bind(room).first());
 }
 
 // ---- pairing meeting ids

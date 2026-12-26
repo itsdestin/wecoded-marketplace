@@ -31,3 +31,7 @@ CREATE TABLE mesh_meets (
   m          TEXT PRIMARY KEY,
   expires_at INTEGER NOT NULL    -- ms
 ) WITHOUT ROWID;
+
+-- Paired sets erased after 90 idle days: only the room hash, so returning devices are told to pair again and the room is never started again.
+-- Outside mesh_rooms, so it takes no place under the set ceiling.
+CREATE TABLE mesh_erased (room TEXT PRIMARY KEY) WITHOUT ROWID;

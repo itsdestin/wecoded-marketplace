@@ -33,7 +33,8 @@ import {
 } from "./protocol";
 import { deviceIdFor, isEd25519Point, randomHex, relayAuthMessage, roomIdFor, rosterStatementMessage, verifyEd25519 } from "./auth";
 import { limiterAllows, meshMode, type MeshMode } from "./routes";
-import { EXEMPT_CEILING_FACTOR, PUBLIC_UNPAIRED_CAP_BYTES, RESERVE_CHUNK_BYTES, RESERVE_REPORT_MS, UNPAIRED_IDLE_ERASE_MS, ceilings, forgetRoom, recordMeet, relistLive, reportRoom, setReservation } from "./registry";
+import { EXEMPT_CEILING_FACTOR, PUBLIC_UNPAIRED_CAP_BYTES, RESERVE_CHUNK_BYTES, RESERVE_REPORT_MS, UNPAIRED_IDLE_ERASE_MS, ceilings, forgetRoom, markErased, recordMeet, relistLive, reportRoom, setReservation } from "./registry";
+import { closedSocket } from "./routes";
 import { meshCount } from "./metrics";
 
 /** The only logging in the relay. Event name + 8-character room prefix, nothing else. */
@@ -64,7 +65,7 @@ interface Att {
   sent?: boolean;       // a guest has sent its first message (until then it holds the slot only MEET_JOIN_DEADLINE_MS)
 }
 
-/** Tunable per instance so tests can exercise ceilings without writing 900 MiB. */
+/** Tunable per instance so tests can exercise ceilings without writing 1 GiB. */
 export interface MeshLimits {
   setCap: number; prePairCap: number; maxGroups: number; maxFrame: number; outWindowBytes: number;
   // Per-writer / per-group quotas (review 2, N6). Instance fields so tests can exercise them without writing hundreds of MiB.
@@ -177,7 +178,7 @@ export class MeshRelayRoom {
   // ---------------------------------------------------------------- accounting
   private cap(): number {
     if (this.metaNum("paired") === 1) return this.limits.setCap;
-    // WHY 10 MiB in public mode: a set of one device has nobody to hand data to, so it needs only its roster frames; see the arithmetic in registry.ts.
+    // WHY 1 MiB in public mode: a set of one device has nobody to hand data to, so it needs only its roster frames; see the arithmetic in registry.ts.
     return this.mode === "open" ? Math.min(this.limits.prePairCap, PUBLIC_UNPAIRED_CAP_BYTES) : this.limits.prePairCap;
   }
   private fillOf(bytes: number): MeshFill {
@@ -205,6 +206,7 @@ export class MeshRelayRoom {
     if (request.headers.get("Upgrade")?.toLowerCase() !== "websocket") return new Response("expected websocket", { status: 426 });
     if (kind === "meet") return await this.meetConnect();
     this.ensureInit(); // after an abandoned-object erase the tables are rebuilt here, before anything reads them
+    if (this.metaNum("erased") === 1) return closedSocket(CLOSE_SET_ERASED, "set erased"); // (outside public mode there is no registry to say it)
     // These headers are set by routes.ts, which overwrites anything a client sent.
     const room = request.headers.get("X-Mesh-Room");
     const aud = request.headers.get("X-Mesh-Aud");
@@ -682,7 +684,9 @@ export class MeshRelayRoom {
       sent += sz; last = Number(r.seq);
     }
     this.chargeOut(ws, sent);
-    this.send(ws, { op: "frames-end", ...idf, g: h.g, more, last });
+    // WHY told back: an acknowledgement lost with its connection is noticed by comparing, and sent again, at the next read.
+    const had = Number(this.q(`SELECT through FROM recv WHERE g=? AND dev=?`, h.g, a.dev)[0]?.through ?? 0);
+    this.send(ws, { op: "frames-end", ...idf, g: h.g, more, last, had });
   }
 
   // ---------------------------------------------------------------- received (acks)
@@ -1184,9 +1188,8 @@ export class MeshRelayRoom {
     if (this.metaNum("retired", 0) === 1) return new Response("gone");
     if (this.rosterRowCount() === 0) { await this.abandonAsync(); return new Response("gone"); }
     if (this.authedSockets().length === 0 && now - this.metaNum("last_connect", now) > this.idleLimit()) {
-      const forgotten = this.metaNum("paired") !== 1;
       await this.eraseAsync();
-      if (forgotten) return new Response("gone");
+      return new Response("gone");
     }
     // Alive: this object is the truth, so it repairs its own registry row (review M3).
     await this.locked(async () => { this.registry({ connected: true, paired: this.metaNum("paired") === 1, bytes: this.reservedNow() }); await this.flushRegistry(); });
@@ -1246,28 +1249,21 @@ export class MeshRelayRoom {
     await this.state.storage.setAlarm(this.now() + Math.max(nextUnauth !== null ? 1000 : 60_000, next - now));
   }
 
-  /** The 90-day erase. A paired set loses everything it was holding but KEEPS its device list (public keys and signed changes) and its message numbering:
-   *  WHY: without the list only the first device could ever start it again, and the others' read positions would point past a restarted count.
-   *  A set of one is forgotten entirely. `emptied` (every device removed) also leaves a one-row tombstone so the same key cannot re-create the room
-   *  (finding 7). */
+  /** The idle erase: everything goes. A set that was paired leaves an "erased" marker (below). `emptied` (every device removed) leaves a one-row
+   *  tombstone so the same key cannot re-create the room (finding 7). */
   async eraseAsync(why: "idle" | "emptied" = "idle"): Promise<void> {
-    if (why === "idle" && this.metaNum("paired") === 1) {
-      this.q(`DELETE FROM frames`);
-      this.q(`DELETE FROM senders`);
-      this.q(`DELETE FROM meets`);
-      this.q(`UPDATE groups SET bytes=0, released_through=next_seq-1`);
-      this.metaSet("total_bytes", 0);
-      meshLog("erased", this.logTag());
-      if (this.mode === "open") { meshCount(this.env, "erase", why); await this.locked(async () => { await this.reconcileReservation(true); await this.flushRegistry(); }); }
-      return;
-    }
     const room = this.metaText("room"); // read BEFORE deleteAll: the registry row goes with the set
+    // A paired set erased for idleness leaves only a marker, so its returning devices pair again instead of starting it anew.
+    const gone = why === "idle" && this.metaNum("paired") === 1;
+    // WHY before anything is deleted: if the registry write fails, the alarm runs again with the set still here.
+    if (gone && this.mode === "open" && room) await markErased(this.env, room);
     for (const w of this.state.getWebSockets()) this.close(w, CLOSE_SET_ERASED, "set erased");
     await this.state.storage.deleteAll();
     // WHY explicit: do not rely on deleteAll() also clearing the alarm; an erased set must not wake on its old schedule.
     await this.state.storage.deleteAlarm();
     this.init();
     if (why === "emptied") this.metaSet("retired", 1);
+    if (gone) this.metaSet("erased", 1);
     meshLog("erased", null);
     if (this.mode === "open") { meshCount(this.env, "erase", why); if (room) await forgetRoom(this.env, room); }
   }
