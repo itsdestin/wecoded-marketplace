@@ -20,15 +20,15 @@ import {
   CHALLENGE_TTL_MS, CLOSE_AUTH_FAILED, CLOSE_BAD_MESSAGE, CLOSE_DEVICE_REMOVED, CLOSE_NOT_AUTHED,
   CLOSE_RELAY_BUSY, CLOSE_SET_ERASED, CLOSE_TOO_FAST, CLOSE_TOO_LARGE, CLOSE_VERSION_REFUSED,
   ABANDON_MS, DEVICE_HEX, FETCH_PAGE_BYTES, GROUP_TTL_MS, KEY_HEX, MAX_DEVICES, MAX_FRAME_BYTES, MAX_GROUPS,
-  MAX_MESSAGE_BYTES, MAX_REGISTERS, MAX_SESSIONS_PER_DEVICE, MAX_SOCKETS, MAX_UNAUTH_SOCKETS, MESH_MIN_PROTOCOL_VERSION,
+  MAX_MESSAGE_BYTES, MAX_SESSIONS_PER_DEVICE, MAX_SOCKETS, MAX_UNAUTH_SOCKETS, MESH_MIN_PROTOCOL_VERSION,
   MESH_PROTOCOL_VERSION, NEARLY_FULL_FRACTION, SILENT_SOCKET_MS, NONCE_HEX, OUT_WINDOW_BYTES, PRE_PAIR_CAP_BYTES, RATE_MAX_HOLDS,
-  RATE_MAX_MESSAGES, RATE_WINDOW_MS, REGISTER_MAX_BYTES, ROOM_HEX, SESSION_HEX, SET_CAP_BYTES,
+  RATE_MAX_MESSAGES, RATE_WINDOW_MS, ROOM_HEX, SESSION_HEX, SET_CAP_BYTES,
   CLOSE_MEET_ENDED, CLOSE_MEET_REFUSED, MEET_HEX, MEET_JOIN_DEADLINE_MS, MEET_LIFETIME_MS, MEET_MAX_GUEST_CONNECTS, MEET_MAX_MESSAGES,
   MEET_MAX_HOST_MESSAGE_BYTES, MEET_MAX_MESSAGE_BYTES, MEET_MAX_OPEN_PER_DEVICE, MEET_MAX_OPEN_PER_ROOM, MEET_MAX_SOCKETS, MEET_MAX_TOTAL_BYTES, MEET_OPENS_PER_DEVICE_HOUR, MEET_OPENS_PER_ROOM_HOUR, MEET_RATE_MAX_MESSAGES,
   FIRST_STATEMENT_SKEW_MS, MAX_KNOWN_KEYS, ROSTER_MAX_PER_SIGNER, ROSTER_MAX_PER_SIGNER_HOUR, ROSTER_MAX_SEEN,
   CONTROL_FRAME_TTL_MS, CONTROL_GROUPS, CONTROL_RESERVE_FRACTION, OTHER_GROUP_MAX_BYTES, OTHER_WRITER_MAX_BYTES, OTHER_WRITER_MAX_FRAMES,
   ROSTER_WRITER_MAX_BYTES, ROSTER_WRITER_MAX_FRAMES, isControlGroup,
-  SET_IDLE_ERASE_MS, SIG_HEX, UNAUTH_DEADLINE_MS, UNAUTH_MAX_MESSAGE_BYTES, UNAUTH_MIN_AGE_MS, isCount, isGroupName, isHex, isRegisterKey, packMessage, unpackMessage,
+  SET_IDLE_ERASE_MS, SIG_HEX, UNAUTH_DEADLINE_MS, UNAUTH_MAX_MESSAGE_BYTES, UNAUTH_MIN_AGE_MS, isCount, isGroupName, isHex, packMessage, unpackMessage,
   type MeshFill, type MeshUsage,
 } from "./protocol";
 import { deviceIdFor, isEd25519Point, randomHex, relayAuthMessage, roomIdFor, rosterStatementMessage, verifyEd25519 } from "./auth";
@@ -53,7 +53,6 @@ interface Att {
   nonce: string | null; // outstanding challenge; cleared the moment it is used (single use)
   issuedAt: number;
   ip: string;           // only for the set-creation limiter; dropped when auth completes
-  lastBeat: number;     // highest beat number seen on this socket
   seen?: number;        // when it last signed in or sent a message (pings are timed by the platform, not here)
   gone?: boolean;       // judged silent: announced off and being closed; nothing more is taken from it or sent to it
   // ---- pairing meeting point sockets only (the same class serves both; a meeting object is named "meet:<id>") ----
@@ -80,7 +79,6 @@ export interface MeshLimits {
 /** Most statement ids the ancestry walk will visit (a log is capped at 16384 entries); named so a test can prove the bound exists. */
 export const ANCESTRY_WALK_LIMIT = 16384;
 
-const TEXT = new TextEncoder();
 // Same cap as MAX_HEADER_BYTES for a meeting message's header (kept as its own name so a meeting header could be tightened alone).
 const MAX_HEADER_BYTES_MEET = 1024;
 
@@ -132,14 +130,11 @@ export class MeshRelayRoom {
     // w = the writing device and t = when it was stored (review 2): per-writer quotas, freeing a removed writer's frames, and the 90-day control expiry.
     this.q(`CREATE TABLE IF NOT EXISTS frames(g TEXT, seq INTEGER, sz INTEGER, b BLOB, w TEXT, t INTEGER, PRIMARY KEY(g,seq)) WITHOUT ROWID`);
     this.q(`CREATE TABLE IF NOT EXISTS groups(g TEXT PRIMARY KEY, next_seq INTEGER NOT NULL, bytes INTEGER NOT NULL,
-            last_line_at INTEGER NOT NULL, last_touch INTEGER NOT NULL, released_through INTEGER NOT NULL, last_writer TEXT NOT NULL,
+            last_line_at INTEGER NOT NULL, last_touch INTEGER NOT NULL, released_through INTEGER NOT NULL,
             has_line INTEGER NOT NULL DEFAULT 0) WITHOUT ROWID`);
     // WHY has_line (review finding 5): the 30-day rule and set-full release are about CHAT LINES. A group becomes a line group on its first
     // `line:true` hold; a group that never had one (the roster group, other control traffic) is a control group, which neither rule may touch.
     this.q(`CREATE TABLE IF NOT EXISTS recv(g TEXT, dev TEXT, through INTEGER NOT NULL, PRIMARY KEY(g,dev)) WITHOUT ROWID`);
-    this.q(`CREATE TABLE IF NOT EXISTS regs(k TEXT PRIMARY KEY, v BLOB, tok INTEGER NOT NULL, rev INTEGER NOT NULL) WITHOUT ROWID`);
-    // WHY the index: "what changed since revision N" otherwise reads every register (T7 measured 6,000 rows to return 0).
-    this.q(`CREATE INDEX IF NOT EXISTS regs_rev ON regs(rev)`);
     // A removed device keeps its row (removed=1) as a ban, so it cannot simply be re-added (threat model R-6, partly).
     this.q(`CREATE TABLE IF NOT EXISTS roster(dev TEXT PRIMARY KEY, sign_key TEXT NOT NULL, added_at INTEGER NOT NULL, removed INTEGER NOT NULL DEFAULT 0) WITHOUT ROWID`);
     // Per-sender numbering for duplicate/replay refusal. Key is (device, run session): the app picks a
@@ -162,28 +157,8 @@ export class MeshRelayRoom {
     // Pairing meetings this ROOM has opened (opened only by an authenticated member). The meeting id itself is the key; the
     // meeting object holds the actual pipe. Kept for an hour so the per-room hourly cap can count them.
     this.q(`CREATE TABLE IF NOT EXISTS meets(m TEXT PRIMARY KEY, created INTEGER NOT NULL, expires INTEGER NOT NULL, opener TEXT NOT NULL DEFAULT '') WITHOUT ROWID`);
-    this.migrate();
-    // Indexes come AFTER the migration: they name columns an old table may not have had yet.
     this.q(`CREATE INDEX IF NOT EXISTS rentries_signer ON rentries(signer, t)`);
     this.q(`CREATE INDEX IF NOT EXISTS frames_w ON frames(w)`);
-  }
-
-  /** WHY (review 2, N10): `CREATE TABLE IF NOT EXISTS` never changes a table that already exists, so an object created by older code kept the old
-   *  `groups` / `meets` shape and its first hold or meet-open died with handler-error (1011). Each column added since is checked on every start (a handful of
-   *  schema reads, no row reads, and no marker row that would show up in storage) and added if missing. No production object exists; this keeps test relays working. */
-  private migrate(): void {
-    const add = (table: string, col: string, ddl: string): boolean => {
-      const cols = this.q(`PRAGMA table_info(${table})`).map((r) => String(r.name));
-      if (cols.includes(col)) return false;
-      this.q(`ALTER TABLE ${table} ADD COLUMN ${col} ${ddl}`);
-      return true;
-    };
-    add("groups", "has_line", "INTEGER NOT NULL DEFAULT 0");
-    add("meets", "opener", "TEXT NOT NULL DEFAULT ''");
-    add("rentries", "t", "INTEGER NOT NULL DEFAULT 0");
-    add("frames", "w", "TEXT");
-    // Frames written before the stamp existed count as written now, so the 90-day clock starts at the upgrade rather than expiring them at once.
-    if (add("frames", "t", "INTEGER")) this.q(`UPDATE frames SET t=? WHERE t IS NULL`, this.now());
   }
 
   private ensureInit(): void { if (!this.tablesReady) { this.init(); this.tablesReady = true; } }
@@ -226,7 +201,6 @@ export class MeshRelayRoom {
     if (kind === "meet-create") return await this.meetCreate(request);
     if (kind === "meet-check") return this.meetCheck(request.headers.get("X-Mesh-Meet") ?? "");
     if (kind === "purge-check") return await this.purgeCheck();
-    if (kind === "relist-check") return await this.relistCheck();
     if (kind === "meet-gone") return this.meetGone(request.headers.get("X-Mesh-Meet") ?? "");
     if (request.headers.get("Upgrade")?.toLowerCase() !== "websocket") return new Response("expected websocket", { status: 426 });
     if (kind === "meet") return await this.meetConnect();
@@ -271,7 +245,7 @@ export class MeshRelayRoom {
     const [client, server] = Object.values(pair) as [WebSocket, WebSocket];
     this.state.acceptWebSocket(server);
     const nonce = randomHex(NONCE_HEX / 2);
-    const att: Att = { authed: false, dev: "", room, aud, nonce, issuedAt: now, ip: (request.headers.get("X-Mesh-Ip") ?? "").slice(0, 64), lastBeat: 0 };
+    const att: Att = { authed: false, dev: "", room, aud, nonce, issuedAt: now, ip: (request.headers.get("X-Mesh-Ip") ?? "").slice(0, 64) };
     server.serializeAttachment(att);
     this.send(server, { op: "challenge", aud, nonce, v: MESH_PROTOCOL_VERSION, min: MESH_MIN_PROTOCOL_VERSION });
     // The alarm closes this socket at its deadline even if nobody ever connects again, and (if no device ever
@@ -386,18 +360,12 @@ export class MeshRelayRoom {
       switch (m.op) {
         case "auth": return this.close(ws, CLOSE_BAD_MESSAGE, "already authenticated");
         case "hold": return await this.hold(ws, a, h, m.payload);
-        case "fetch-after": return this.fetchAfter(ws, h);
+        case "fetch-after": return this.fetchAfter(ws, a, h);
         case "received": return this.received(ws, a, h);
-        case "drop-group": return this.dropGroupOp(ws, h);
-        case "reg-get": return this.regGet(ws, h);
-        case "reg-list": return this.regList(ws, h);
-        case "reg-set": return await this.regSetEntry(ws, a, h, m.payload);
         case "presence": return this.send(ws, { op: "presence-result", ...this.idOf(h), devices: this.onlineDevices() });
         case "pass": return this.pass(ws, a, h, m.payload);
-        case "beat": return this.beat(ws, a, h);
         case "roster-put": return await this.rosterPut(ws, a, h);
         case "meet-open": return await this.meetOpen(ws, a, h);
-        case "usage": return this.send(ws, { op: "usage-result", ...this.idOf(h), usage: this.usage() });
         case "holding": return this.setHolding(ws, a, h);
         // Unknown ops are answered, not punished: a newer app may speak an op this relay lacks.
         default: return this.send(ws, { op: "error", ...this.idOf(h), reason: "unknown-op" });
@@ -483,7 +451,6 @@ export class MeshRelayRoom {
       if (this.activeDevices().length > 0 || this.rosterRowCount() > 0) return fail("refused", CLOSE_AUTH_FAILED, "refused");
       // A set whose last device was removed is retired for good (finding 7): the same key cannot resurrect the room id.
       if (this.metaNum("retired", 0) === 1) return fail("refused", CLOSE_AUTH_FAILED, "refused");
-      if (this.bannedIds().includes(dev)) return fail("refused", CLOSE_AUTH_FAILED, "refused"); // removed before an idle erase (F-2)
       const signKey = h.signKey;
       if (typeof signKey !== "string") return fail("refused", CLOSE_AUTH_FAILED, "refused");
       // Self-certifying names: the room and the device id must both be derived from the key presented.
@@ -509,7 +476,7 @@ export class MeshRelayRoom {
     }
 
     // WHY on ANY sign-in (review M3): a set whose registry row was lost or never marked connected repairs it the next time any device signs in.
-    if (this.mode === "open" && !this.reportedSignIn) { this.reportedSignIn = true; this.registry({ connected: true, paired: this.metaNum("paired") === 1 }); }
+    if (this.mode === "open" && !this.reportedSignIn) { this.reportedSignIn = true; this.registry({ connected: true, paired: this.metaNum("paired") === 1, bytes: this.reservedNow() }); }
     ws.serializeAttachment({ ...a, authed: true, dev, nonce: null, ip: "", seen: this.now() } satisfies Att);
     // Throttled: at most one write an hour, not one per reconnect (rows written are billed).
     const t = this.now();
@@ -520,18 +487,11 @@ export class MeshRelayRoom {
     this.reapSilent();
     this.announcePresence(dev, "on");
   }
-  /** Ring a device that has just signed in for each group that holds more than it has acknowledged, newest first: the doorbells it missed while it was away. WHY only groups it has acknowledged before: a
+  /** Ring a device that has just signed in for each group that holds another device's frames it has not acknowledged, newest first: the doorbells it missed while it was away. WHY only groups it has acknowledged before: a
    *  device with a thousand chats would otherwise have to read them all to find the one with a new line, and a device that has read nothing yet (a first copy) is not rung at all and keeps its own order. */
   private ringUnread(ws: WebSocket, dev: string): void {
-    const rows = this.q(`SELECT gr.g g, gr.next_seq n FROM groups gr JOIN recv r ON r.g=gr.g AND r.dev=? WHERE gr.bytes>0 AND gr.next_seq-1>r.through ORDER BY gr.last_touch DESC LIMIT ?`, dev, MAX_RINGS_AT_SIGN_IN);
+    const rows = this.q(`SELECT gr.g g, gr.next_seq n FROM groups gr JOIN recv r ON r.g=gr.g AND r.dev=? WHERE EXISTS(SELECT 1 FROM frames f WHERE f.g=gr.g AND f.seq>r.through AND f.w<>r.dev) ORDER BY gr.last_touch DESC LIMIT ?`, dev, MAX_RINGS_AT_SIGN_IN);
     for (const r of rows) this.send(ws, { op: "doorbell", g: String(r.g), seq: Number(r.n) - 1 });
-  }
-  /** Device ids (hex) the relay must never let start the room again: removed devices of this life, plus any carried over from an earlier idle erase. */
-  private bannedIds(): string[] {
-    const carried = this.metaText("banned");
-    const out = new Set<string>(carried ? (JSON.parse(carried) as string[]) : []);
-    for (const r of this.q(`SELECT dev FROM roster WHERE removed=1`)) out.add(String(r.dev));
-    return [...out].slice(0, MAX_KNOWN_KEYS);
   }
   private rosterRowCount(): number { return Number(this.q(`SELECT count(*) n FROM roster`)[0]!.n); }
 
@@ -610,7 +570,7 @@ export class MeshRelayRoom {
     let newGroup = false;
     const insertGroup = () => {
       // The class is decided here, once (has_line is never updated afterwards).
-      this.q(`INSERT INTO groups(g,next_seq,bytes,last_line_at,last_touch,released_through,last_writer,has_line) VALUES(?,?,?,?,?,?,?,?)`, g, 1, 0, now, now, 0, a.dev, isLine ? 1 : 0);
+      this.q(`INSERT INTO groups(g,next_seq,bytes,last_line_at,last_touch,released_through,has_line) VALUES(?,?,?,?,?,?,?)`, g, 1, 0, now, now, 0, isLine ? 1 : 0);
     };
     if (!grp) {
       if (Number(this.q(`SELECT count(*) n FROM groups`)[0]!.n) >= this.limits.maxGroups) return void this.send(ws, { op: "over-limit", ...idf, why: "groups" });
@@ -649,7 +609,7 @@ export class MeshRelayRoom {
     }
     if (newGroup) insertGroup();
     let released: Array<{ g: string; through: number }> = [];
-    if (this.totalBytes() + size > capLimit) released = this.makeRoom(size, g, a.dev, capLimit);
+    if (this.totalBytes() + size > capLimit) released = this.makeRoom(size, g, capLimit);
     if (this.totalBytes() + size > capLimit) {
       // WHY announce first (finding 10): groups were already emptied above; devices must hear "released" even when
       // this write is then refused (possible only if byte accounting drifted), instead of discovering it later as a gap.
@@ -659,8 +619,8 @@ export class MeshRelayRoom {
 
     const seq = Number(grp.next_seq);
     this.q(`INSERT INTO frames(g,seq,sz,b,w,t) VALUES(?,?,?,?,?,?)`, g, seq, size, payload, a.dev, now);
-    this.q(`UPDATE groups SET next_seq=?, bytes=bytes+?, last_touch=?, last_writer=?, last_line_at=CASE WHEN ? THEN ? ELSE last_line_at END WHERE g=?`,
-      seq + 1, size, now, a.dev, isLine ? 1 : 0, now, g);
+    this.q(`UPDATE groups SET next_seq=?, bytes=bytes+?, last_touch=?, last_line_at=CASE WHEN ? THEN ? ELSE last_line_at END WHERE g=?`,
+      seq + 1, size, now, isLine ? 1 : 0, now, g);
     this.metaSet("total_bytes", this.totalBytes() + size);
     this.noteSender(a.dev, session, n, now, !sender);
     this.send(ws, { op: "stored", ...idf, g, seq, fill: this.fillOf(this.totalBytes()) });
@@ -679,12 +639,11 @@ export class MeshRelayRoom {
     }
   }
 
-  /** Release whole LINE groups (never a control group: roster frames must survive memory pressure, review finding 5), least recently used first, the WRITER'S OWN groups before anyone else's
-   *  (threat model Y-9: one device should not push another's waiting data out first), never the group
-   *  being written. Every release is announced by the caller and kept as a mark on the group. */
-  private makeRoom(need: number, protectG: string, writer: string, capLimit: number): Array<{ g: string; through: number }> {
+  /** Release whole LINE groups (never a control group: roster frames must survive memory pressure, review finding 5), the chat whose last message is oldest
+   *  first (owner's decision), never the group being written. Every release is announced by the caller and kept as a mark on the group. */
+  private makeRoom(need: number, protectG: string, capLimit: number): Array<{ g: string; through: number }> {
     const released: Array<{ g: string; through: number }> = [];
-    const victims = this.q(`SELECT g, next_seq FROM groups WHERE g<>? AND bytes>0 AND has_line=1 ORDER BY (last_writer=?) DESC, last_touch ASC`, protectG, writer);
+    const victims = this.q(`SELECT g, next_seq FROM groups WHERE g<>? AND bytes>0 AND has_line=1 ORDER BY last_line_at ASC`, protectG);
     for (const v of victims) {
       if (this.totalBytes() + need <= capLimit) break;
       released.push({ g: String(v.g), through: Number(v.next_seq) - 1 });
@@ -703,20 +662,8 @@ export class MeshRelayRoom {
     return Number(row.next_seq) - 1;
   }
 
-  private dropGroupOp(ws: WebSocket, h: Record<string, unknown>): void {
-    if (!isGroupName(h.g)) return this.send(ws, { op: "refused", ...this.idOf(h), reason: "bad-header" });
-    // WHY control groups are never dropped (white-hat review S5): the roster group holds the removal bundles and entries an offline device still needs, and
-    // any member could empty it. Design 5.6 honours `drop` only for a deleted chat; the relay cannot see the app's log, so the simplest safe rule it can
-    // enforce is "never the roster". (A chat's group can still be dropped by a member; that is announced as `released` and writers re-offer, INV-3.)
-    if (isControlGroup(h.g)) return this.send(ws, { op: "refused", ...this.idOf(h), reason: "control-group" });
-    if (!this.q(`SELECT 1 FROM groups WHERE g=?`, h.g)[0]) return this.send(ws, { op: "refused", ...this.idOf(h), reason: "unknown-group" });
-    const through = this.emptyGroup(h.g);
-    this.broadcast({ op: "released", g: h.g, throughSeq: through });
-    this.send(ws, { op: "ok", ...this.idOf(h) });
-  }
-
   // ---------------------------------------------------------------- fetch-after
-  private fetchAfter(ws: WebSocket, h: Record<string, unknown>): void {
+  private fetchAfter(ws: WebSocket, a: Att, h: Record<string, unknown>): void {
     const idf = this.idOf(h);
     if (!isGroupName(h.g) || !isCount(h.seq)) return this.send(ws, { op: "refused", ...idf, reason: "bad-header" });
     // WHY (finding 9): a member could otherwise pull 4 MiB per request, 300 requests per window, on 64 connections.
@@ -727,7 +674,8 @@ export class MeshRelayRoom {
     // WHY the app may ask for less: everything it is sent after this reply waits behind it on a slow link. The first frame always goes, so it cannot stall.
     const page = isCount(h.max) ? Math.min(h.max, FETCH_PAGE_BYTES) : FETCH_PAGE_BYTES;
     let sent = 0, last = h.seq, more = false;
-    for (const r of this.sql.exec(`SELECT seq, sz, b, w FROM frames WHERE g=? AND seq>? ORDER BY seq`, h.g, h.seq)) {
+    // WHY not the asker's own: it has them already, and they are not waiting for it
+    for (const r of this.sql.exec(`SELECT seq, sz, b, w FROM frames WHERE g=? AND seq>? AND w<>? ORDER BY seq`, h.g, h.seq, a.dev)) {
       const sz = Number(r.sz);
       if (sent + sz > page && sent > 0) { more = true; break; }
       this.send(ws, { op: "frame", ...idf, g: h.g, seq: Number(r.seq), w: r.w === null || r.w === undefined ? null : String(r.w) }, new Uint8Array(r.b as ArrayBuffer));
@@ -738,7 +686,7 @@ export class MeshRelayRoom {
   }
 
   // ---------------------------------------------------------------- received (acks)
-  /** A frame is dropped once EVERY active roster device has reported receiving it. A device that has said
+  /** A frame goes the moment EVERY other active roster device has reported receiving it (its writer has it by definition). A device that has said
    *  nothing blocks the drop, so apps report `through = head` for chats they do not want (T7 finding 9). */
   private received(ws: WebSocket, a: Att, h: Record<string, unknown>): void {
     const idf = this.idOf(h);
@@ -748,92 +696,21 @@ export class MeshRelayRoom {
     // A device cannot acknowledge lines that do not exist yet (that would pre-approve their deletion).
     if (h.through > Number(grp.next_seq) - 1) return this.send(ws, { op: "refused", ...idf, reason: "through-beyond-head" });
     this.q(`INSERT INTO recv(g,dev,through) VALUES(?,?,?) ON CONFLICT(g,dev) DO UPDATE SET through=MAX(through,excluded.through)`, h.g, a.dev, h.through);
-    // Only devices still on the roster count; a removed device's counters never trigger or block a drop (threat model Y-10).
-    const m = this.q(`SELECT count(*) n, min(through) m FROM recv WHERE g=? AND dev IN (SELECT dev FROM roster WHERE removed=0)`, h.g)[0]!;
-    if (Number(m.n) >= this.activeDevices().length) this.dropReceived(h.g, Number(m.m));
+    this.dropDelivered(h.g);
     this.send(ws, { op: "ok", ...idf });
   }
-  private dropReceived(g: string, through: number): void {
-    const sz = Number(this.q(`SELECT coalesce(sum(sz),0) s FROM frames WHERE g=? AND seq<=?`, g, through)[0]!.s);
+  /** WHY only devices still on the roster count: a removed device's counters never trigger or block a drop (threat model Y-10). */
+  private dropDelivered(g: string): void {
+    const which = `FROM frames WHERE g=? AND NOT EXISTS (SELECT 1 FROM roster d LEFT JOIN recv r ON r.g=frames.g AND r.dev=d.dev
+      WHERE d.removed=0 AND d.dev<>frames.w AND coalesce(r.through,0)<frames.seq)`;
+    const sz = Number(this.q(`SELECT coalesce(sum(sz),0) s ${which}`, g)[0]!.s);
     if (!sz) return;
-    this.q(`DELETE FROM frames WHERE g=? AND seq<=?`, g, through);
+    this.q(`DELETE ${which}`, g);
     this.q(`UPDATE groups SET bytes=bytes-? WHERE g=?`, sz, g);
     this.metaSet("total_bytes", Math.max(0, this.totalBytes() - sz));
   }
 
-  // ---------------------------------------------------------------- registers (compare-and-swap)
-  private regGet(ws: WebSocket, h: Record<string, unknown>): void {
-    if (!isRegisterKey(h.key)) return this.send(ws, { op: "refused", ...this.idOf(h), reason: "bad-header" });
-    const r = this.q(`SELECT k, v, tok FROM regs WHERE k=?`, h.key)[0];
-    const len = r ? (r.v as ArrayBuffer).byteLength : 0;
-    this.send(ws, { op: "reg-result", ...this.idOf(h), regs: r ? [{ key: String(r.k), token: Number(r.tok), len }] : [] }, r ? new Uint8Array(r.v as ArrayBuffer) : null);
-  }
-  private regList(ws: WebSocket, h: Record<string, unknown>): void {
-    const since = h.sinceRev === undefined ? 0 : h.sinceRev;
-    if (!isCount(since)) return this.send(ws, { op: "refused", ...this.idOf(h), reason: "bad-header" });
-    if (!this.outBudgetLeft(ws)) return this.send(ws, { op: "over-limit", ...this.idOf(h), why: "rate" });
-    // WHY paged by revision: 4096 registers of 16 KiB could be 64 MiB; replies stay near FETCH_PAGE_BYTES and say `more`.
-    const rows: Array<{ k: string; v: Uint8Array; tok: number; rev: number }> = [];
-    let total = 0, more = false;
-    for (const r of this.sql.exec(`SELECT k, v, tok, rev FROM regs WHERE rev>? ORDER BY rev`, since)) {
-      const v = new Uint8Array(r.v as ArrayBuffer);
-      if (total + v.length > FETCH_PAGE_BYTES && rows.length > 0) { more = true; break; }
-      rows.push({ k: String(r.k), v, tok: Number(r.tok), rev: Number(r.rev) });
-      total += v.length;
-    }
-    this.chargeOut(ws, total);
-    const body = new Uint8Array(total);
-    let o = 0;
-    for (const r of rows) { body.set(r.v, o); o += r.v.length; }
-    const rev = more ? rows[rows.length - 1]!.rev : this.metaNum("rev", 0);
-    this.send(ws, { op: "reg-list-result", ...this.idOf(h), rev, more, regs: rows.map((r) => ({ key: r.k, token: r.tok, len: r.v.length })) }, body);
-  }
-  /** Same shape as `hold` (second review M2): registers count toward the set's bytes, so a growing write reserves like a hold does (4096 x 16 KiB = 64 MiB per
-   *  paired set would otherwise sit outside the byte bound). Outside public mode: the original synchronous path. */
-  private async regSetEntry(ws: WebSocket, a: Att, h: Record<string, unknown>, payload: Uint8Array): Promise<void> {
-    if (this.mode !== "open") { this.regSet(ws, h, payload, null); return; }
-    await this.locked(async () => {
-      const need = this.regSet(ws, h, payload, null);
-      if (!need) return;
-      const out = await this.setAbsolute(this.wantReserved(need.total), false);
-      if (out === "down") await this.dueIn(RESERVE_REPORT_MS);
-      if (out !== "ok") return this.sendUnreserved(ws, this.idOf(h), out);
-      const row = this.q(`SELECT removed FROM roster WHERE dev=?`, a.dev)[0];
-      if (!row || Number(row.removed) === 1) return this.close(ws, CLOSE_DEVICE_REMOVED, "device removed");
-      if (ws.readyState !== WebSocket.READY_STATE_OPEN) return;
-      this.regSet(ws, h, payload, need);
-    });
-  }
-  private regSet(ws: WebSocket, h: Record<string, unknown>, payload: Uint8Array, again: { total: number } | null): { total: number } | undefined {
-    const idf = this.idOf(h);
-    if (!isRegisterKey(h.key) || !isCount(h.expectToken)) return void this.send(ws, { op: "refused", ...idf, reason: "bad-header" });
-    if (payload.byteLength > REGISTER_MAX_BYTES) return void this.send(ws, { op: "over-limit", ...idf, why: "register" });
-    const cur = this.q(`SELECT tok, v FROM regs WHERE k=?`, h.key)[0];
-    const curTok = cur ? Number(cur.tok) : 0;
-    if (curTok !== h.expectToken) {
-      return void this.send(ws, { op: "conflict", ...idf, token: curTok, len: cur ? (cur.v as ArrayBuffer).byteLength : 0 }, cur ? new Uint8Array(cur.v as ArrayBuffer) : null);
-    }
-    if (!cur && Number(this.q(`SELECT count(*) n FROM regs`)[0]!.n) >= MAX_REGISTERS) return void this.send(ws, { op: "over-limit", ...idf, why: "register" });
-    // WHY registers count toward the set's storage ceiling (finding 4): up to 4096 x 16 KiB = 64 MiB sat outside every
-    // cap. Counted as key + value bytes; an overwrite only counts the change, and a shrinking write is always allowed.
-    const newSize = TEXT.encode(h.key).length + payload.byteLength;
-    const oldSize = cur ? TEXT.encode(h.key).length + (cur.v as ArrayBuffer).byteLength : 0;
-    if (newSize > oldSize && this.totalBytes() + (newSize - oldSize) > this.cap()) return void this.send(ws, { op: "over-limit", ...idf, why: "set", fill: this.fillOf(this.totalBytes()) });
-    if (this.mode === "open" && newSize > oldSize) {
-      const total = this.totalBytes() + (newSize - oldSize);
-      if (this.wantReserved(total) > this.reservedNow()) {
-        if (again === null) return { total };
-        return void this.send(ws, { op: "over-limit", ...idf, why: "set", fill: "full" });
-      }
-    }
-    this.metaSet("total_bytes", Math.max(0, this.totalBytes() + newSize - oldSize));
-    const rev = this.metaNum("rev", 0) + 1;
-    this.metaSet("rev", rev);
-    this.q(`INSERT INTO regs(k,v,tok,rev) VALUES(?,?,?,?) ON CONFLICT(k) DO UPDATE SET v=excluded.v, tok=excluded.tok, rev=excluded.rev`, h.key, payload, curTok + 1, rev);
-    this.send(ws, { op: "reg-ok", ...idf, token: curTok + 1 });
-  }
-
-  // ---------------------------------------------------------------- live lane: pass-through and beats (never stored)
+  // ---------------------------------------------------------------- live lane: pass-through (never stored)
   private pass(ws: WebSocket, a: Att, h: Record<string, unknown>, payload: Uint8Array): void {
     const idf = this.idOf(h);
     if (!isGroupName(h.g) || !(h.to === "all" || isHex(h.to, DEVICE_HEX))) return this.send(ws, { op: "refused", ...idf, reason: "bad-header" });
@@ -841,15 +718,6 @@ export class MeshRelayRoom {
     // `from` is stamped here from the proven connection; whatever the client wrote is ignored.
     this.broadcast({ op: "pass", from: a.dev, g: h.g }, { exceptDev: a.dev, payload, ...(h.to === "all" ? {} : { toDev: h.to as string }) });
   }
-  /** Numbered beat (design 5.2): forwarded to the other devices, never stored. A beat whose number is not
-   *  higher than the last one on this connection is a replay or a duplicate and is silently dropped. */
-  private beat(ws: WebSocket, a: Att, h: Record<string, unknown>): void {
-    if (!isCount(h.n) || h.n < 1) return this.send(ws, { op: "refused", ...this.idOf(h), reason: "bad-header" });
-    if (h.n <= a.lastBeat) return;
-    ws.serializeAttachment({ ...a, lastBeat: h.n } satisfies Att);
-    this.broadcast({ op: "beat", from: a.dev, n: h.n }, { exceptDev: a.dev });
-  }
-
   // ---------------------------------------------------------------- roster (public keys only, signed changes)
   /** WHY signed (review finding 8): the old plain add/remove let ANY connected device add keys or remove the owner's first
    *  device. Now a change is accepted only as a statement signed by a CURRENT member (see auth.ts rosterStatementMessage),
@@ -965,10 +833,7 @@ export class MeshRelayRoom {
     // An empty roster erases the set at once (design 5.6).
     if (this.activeDevices().length === 0) return await this.eraseAsync("emptied");
     // Removal can complete other devices' acknowledgement sets: re-run the drop rule for held groups.
-    for (const g of this.q(`SELECT g FROM groups WHERE bytes>0`)) {
-      const m = this.q(`SELECT count(*) n, min(through) m FROM recv WHERE g=? AND dev IN (SELECT dev FROM roster WHERE removed=0)`, g.g)[0]!;
-      if (Number(m.n) >= this.activeDevices().length) this.dropReceived(String(g.g), Number(m.m));
-    }
+    for (const g of this.q(`SELECT g FROM groups WHERE bytes>0`)) this.dropDelivered(String(g.g));
   }
   /** WHY (review 2, N6): a removed device's frames in every non-roster group are freed at once, so junk it wrote cannot outlive it. Its roster frames stay:
    *  they are the removal bundles and entries other devices still need. The groups keep their numbering (a hole in the sequence is harmless to a fetch). */
@@ -1085,7 +950,7 @@ export class MeshRelayRoom {
     const pair = new WebSocketPair();
     const [client, server] = Object.values(pair) as [WebSocket, WebSocket];
     this.state.acceptWebSocket(server);
-    server.serializeAttachment({ authed: false, dev: "", room: "", aud: "", nonce: null, issuedAt: now, ip: "", lastBeat: 0, meet: true, role: "", lastN: 0, at: now } satisfies Att);
+    server.serializeAttachment({ authed: false, dev: "", room: "", aud: "", nonce: null, issuedAt: now, ip: "", meet: true, role: "", lastN: 0, at: now } satisfies Att);
     await this.armAt(now + MEET_JOIN_DEADLINE_MS);
     return new Response(null, { status: 101, webSocket: client });
   }
@@ -1318,20 +1183,15 @@ export class MeshRelayRoom {
     // A retired set (every device removed) is a tombstone: it must NOT be wiped (that would let the same key start the room again); its row goes.
     if (this.metaNum("retired", 0) === 1) return new Response("gone");
     if (this.rosterRowCount() === 0) { await this.abandonAsync(); return new Response("gone"); }
-    if (this.authedSockets().length === 0 && now - this.metaNum("last_connect", now) > this.idleLimit()) { await this.eraseAsync(); return new Response("gone"); }
+    if (this.authedSockets().length === 0 && now - this.metaNum("last_connect", now) > this.idleLimit()) {
+      const forgotten = this.metaNum("paired") !== 1;
+      await this.eraseAsync();
+      if (forgotten) return new Response("gone");
+    }
     // Alive: this object is the truth, so it repairs its own registry row (review M3).
     await this.locked(async () => { this.registry({ connected: true, paired: this.metaNum("paired") === 1, bytes: this.reservedNow() }); await this.flushRegistry(); });
     return new Response("alive");
   }
-  /** Asked only after a caller proved the key for this room (create.ts): does this object hold a live roster? Answers its size so the registry row is right. */
-  private async relistCheck(): Promise<Response> {
-    this.ensureInit();
-    if (this.metaNum("retired", 0) !== 1 && this.rosterRowCount() > 0) return new Response(JSON.stringify({ paired: this.metaNum("paired") === 1, bytes: this.reservedNow() }), { status: 200 });
-    // Nothing to keep. An empty object that this question just created erases itself again (a tombstone is left alone).
-    if (this.metaNum("retired", 0) !== 1) await this.abandonAsync();
-    return new Response("none", { status: 404 });
-  }
-
   async alarm(): Promise<void> {
     this.ensureInit();
     const now = this.now();
@@ -1386,20 +1246,27 @@ export class MeshRelayRoom {
     await this.state.storage.setAlarm(this.now() + Math.max(nextUnauth !== null ? 1000 : 60_000, next - now));
   }
 
-  /** Erases everything (registers, roster, frames) and rebuilds the empty tables so the object keeps working.
-   *  `emptied` (every device removed) also leaves a one-row tombstone so the same key cannot re-create the room (finding 7);
-   *  an idle (90-day) erase leaves none, because then the owner's own key legitimately starts a new set. */
+  /** The 90-day erase. A paired set loses everything it was holding but KEEPS its device list (public keys and signed changes) and its message numbering:
+   *  WHY: without the list only the first device could ever start it again, and the others' read positions would point past a restarted count.
+   *  A set of one is forgotten entirely. `emptied` (every device removed) also leaves a one-row tombstone so the same key cannot re-create the room
+   *  (finding 7). */
   async eraseAsync(why: "idle" | "emptied" = "idle"): Promise<void> {
+    if (why === "idle" && this.metaNum("paired") === 1) {
+      this.q(`DELETE FROM frames`);
+      this.q(`DELETE FROM senders`);
+      this.q(`DELETE FROM meets`);
+      this.q(`UPDATE groups SET bytes=0, released_through=next_seq-1`);
+      this.metaSet("total_bytes", 0);
+      meshLog("erased", this.logTag());
+      if (this.mode === "open") { meshCount(this.env, "erase", why); await this.locked(async () => { await this.reconcileReservation(true); await this.flushRegistry(); }); }
+      return;
+    }
     const room = this.metaText("room"); // read BEFORE deleteAll: the registry row goes with the set
     for (const w of this.state.getWebSockets()) this.close(w, CLOSE_SET_ERASED, "set erased");
-    // WHY the removed devices' ids outlive an idle erase (white-hat/standards review F-2, threat model R-6): the room name is derived from the FIRST device's
-    // key, so once the room is empty that key alone could start it again, even if that device had been removed. Only ids are kept (no keys, no frames).
-    const banned = why === "idle" ? this.bannedIds() : [];
     await this.state.storage.deleteAll();
     // WHY explicit: do not rely on deleteAll() also clearing the alarm; an erased set must not wake on its old schedule.
     await this.state.storage.deleteAlarm();
     this.init();
-    if (banned.length) this.metaSet("banned", JSON.stringify(banned));
     if (why === "emptied") this.metaSet("retired", 1);
     meshLog("erased", null);
     if (this.mode === "open") { meshCount(this.env, "erase", why); if (room) await forgetRoom(this.env, room); }

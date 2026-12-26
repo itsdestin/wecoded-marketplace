@@ -22,15 +22,13 @@ export interface Env {
   // Explicit relay mode: "off" | "allowlist" (default when unset) | "open" (NOT implemented: treated as off) | "test-open"
   // (tests only: any valid room, no limiter required). See src/mesh/routes.ts meshMode().
   MESH_RELAY_MODE?: string;
-  // Public ("open") mode only (src/mesh/create.ts, registry.ts). Secret for the stateless creation challenge (set as a Worker secret,
-  // 16+ characters; without it nobody can create a set). Ceilings on NEW sets and the proof-of-work difficulty are optional overrides.
+  // Public ("open") mode only (src/mesh/create.ts, registry.ts). Secret that keys the per-network hash of a new set (set as a Worker secret,
+  // 16+ characters; without it nobody can create a set). Ceilings on NEW sets are optional overrides.
   MESH_CHALLENGE_SECRET?: string;
   MESH_MAX_SETS?: string;
   MESH_MAX_BYTES?: string;
-  MESH_POW_BITS?: string;
   MESH_MAX_CREATES_PER_HOUR?: string;
   MESH_SWEEP_BATCH?: string; // rows the hourly sweep asks about per run (default 12; about 200 on the paid plan)
-  MESH_POW_FLOOR_BITS?: string; // tests only (see src/mesh/create.ts); never set in production
   // The relay's own rate-limit bindings (not the analytics one): connections / meetings, and set creation.
   MESH_RATE_LIMITER?: RateLimit;
   MESH_CREATE_LIMITER?: RateLimit;

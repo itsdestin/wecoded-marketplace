@@ -34,19 +34,6 @@ describe("S1: a removed device cannot remove the device that removed it", () => 
   });
 });
 
-describe("S5: no member can empty the roster group", () => {
-  it("M4: drop-group on `roster` is refused and the frames stay; a chat group can still be dropped (announced)", async () => {
-    const { devices, conns } = await makeSet(["A", "B", "C"]);
-    await conns[0]!.call({ op: "hold", ...(holdHeader(devices[0]!, "roster", 1) as object) } as any, bytesOf(200));
-    await conns[0]!.call({ op: "hold", ...(holdHeader(devices[0]!, "chat1", 2, "a".repeat(32), { line: true }) as object) } as any, bytesOf(200));
-    expect((await conns[1]!.call({ op: "drop-group", g: "roster" })).h).toMatchObject({ op: "refused", reason: "control-group" });
-    const f = await conns[2]!.call({ op: "fetch-after", g: "roster", seq: 0 });
-    expect(f.h.op).toBe("frame");
-    expect((await conns[1]!.call({ op: "drop-group", g: "chat1" })).h.op).toBe("ok");
-  });
-});
-
-
 describe("F-2: an idle erase does not let a REMOVED first device re-create the room", () => {
   const idleErase = async (room: string, conns: Conn[]) => {
     for (const c of conns) c.ws.close(1000, "bye"); // a live socket counts as activity and keeps the set
@@ -60,7 +47,7 @@ describe("F-2: an idle erase does not let a REMOVED first device re-create the r
     expect((await rosterRemove(conns[1]!, devices[0]!.dev)).h.op).toBe("ok");
     await idleErase(room, conns);
     const back = await Conn.open(room);
-    expect((await back.auth(devices[0]!, { firstDevice: true })).h.r).toBe("refused");
+    expect((await back.auth(devices[0]!, { firstDevice: true })).h.r).toBe("removed");
   });
   it("a first device that was never removed can still start the set again after the idle erase", async () => {
     const { room, devices, conns } = await makeSet(["A"]);

@@ -1,6 +1,6 @@
 import { env, runInDurableObject, listDurableObjectIds } from "cloudflare:test";
 import { describe, it, expect } from "vitest";
-import { Conn, HOST, bytesOf, holdHeader, makeSet, newDevice, sign, inRoom, stubFor, rosterAdd, rosterRemove } from "./mesh-helpers";
+import { Conn, HOST, bytesOf, holdHeader, makeSet, newDevice, sign, inRoom, stubFor, rosterAdd, rosterRemove, usageOf } from "./mesh-helpers";
 import { relayAuthMessage, bytesToHex } from "../src/mesh/auth";
 import { MAX_FRAME_BYTES, MESH_PROTOCOL_VERSION } from "../src/mesh/protocol";
 import type { MeshRelayRoom } from "../src/mesh/relay-room";
@@ -117,7 +117,7 @@ describe("connect and membership challenge", () => {
     const { room } = await makeSet(["a"]);
     const c = await Conn.open(room);
     await c.waitFor("challenge");
-    c.send({ op: "usage" });
+    c.send({ op: "presence" });
     expect((await c.waitClosed()).code).toBe(4001);
   });
 
@@ -161,7 +161,7 @@ describe("three devices: live pass-through, held frames, catch-up, acknowledgeme
     // targeted
     b.send({ op: "pass", g: "live", to: devices[2]!.dev }, new Uint8Array([1, 2, 3]));
     expect((await c.waitFor("pass")).payload).toEqual(new Uint8Array([1, 2, 3]));
-    expect((await a.call({ op: "usage" })).h.usage.bytes).toBe(0);
+    expect((await usageOf(a)).bytes).toBe(0);
   });
 
   it("holds frames with growing sequence numbers; devices catch up; frames go once everyone has them", async () => {
@@ -184,7 +184,7 @@ describe("three devices: live pass-through, held frames, catch-up, acknowledgeme
     // partial acks do not drop anything
     await a.call({ op: "received", g: "chat:1", through: 3 });
     await b.call({ op: "received", g: "chat:1", through: 3 });
-    expect((await a.call({ op: "usage" })).h.usage.bytes).toBe(6000);
+    expect((await usageOf(a)).bytes).toBe(6000);
     // tablet comes back, fetches from its own point, acknowledges: now everyone has it, so it is deleted
     const c2 = await Conn.open(room);
     expect((await c2.auth(devices[2]!)).h.r).toBe("ok");
@@ -192,7 +192,7 @@ describe("three devices: live pass-through, held frames, catch-up, acknowledgeme
     const gotC = await c2.frames("fc");
     expect(gotC.filter((m) => m.h.op === "frame").map((m) => m.h.seq)).toEqual([2, 3]);
     await c2.call({ op: "received", g: "chat:1", through: 3 });
-    expect((await a.call({ op: "usage" })).h.usage.bytes).toBe(0);
+    expect((await usageOf(a)).bytes).toBe(0);
     c2.send({ op: "fetch-after", g: "chat:1", seq: 0, id: "fd" });
     expect((await c2.frames("fd")).map((m) => m.h.op)).toEqual(["frames-end"]);
   });
@@ -240,29 +240,6 @@ describe("three devices: live pass-through, held frames, catch-up, acknowledgeme
   });
 });
 
-describe("numbered beats", () => {
-  it("forwards a beat to the others, never to the sender, and drops repeats and older numbers", async () => {
-    const { devices, conns } = await makeSet(["a", "b"]);
-    const [a, b] = conns as [Conn, Conn];
-    a.send({ op: "beat", n: 1 });
-    a.send({ op: "beat", n: 1 });   // duplicate
-    a.send({ op: "beat", n: 3 });
-    a.send({ op: "beat", n: 2 });   // older than 3
-    a.send({ op: "beat", n: 4 });
-    await b.waitFor((m) => m.h.op === "beat" && m.h.n === 4);
-    const beats = b.inbox.filter((m) => m.h.op === "beat").map((m) => m.h.n);
-    expect(beats).toEqual([1, 3]); // 4 was consumed by the wait above
-    expect(a.inbox.some((m) => m.h.op === "beat")).toBe(false);
-    expect(b.inbox.find((m) => m.h.op === "beat")!.h.from).toBe(devices[0]!.dev);
-  });
-  it("refuses a beat with a bad number", async () => {
-    const { conns } = await makeSet(["a"]);
-    for (const n of [0, -1, 1.5, "x", null]) {
-      expect((await conns[0]!.call({ op: "beat", n } as any)).h.reason).toBe("bad-header");
-    }
-  });
-});
-
 describe("storage accounting and ceilings", () => {
   it("rejects a frame over 1 MiB and accepts exactly 1 MiB", async () => {
     const { devices, conns } = await makeSet(["a", "b"]);
@@ -279,8 +256,8 @@ describe("storage accounting and ceilings", () => {
     expect(first.h.usage).toMatchObject({ cap: 100 * 1024 * 1024, paired: false });
     const second = await newDevice();
     expect((await rosterAdd(a, second.signKey)).h.op).toBe("ok");
-    const u = (await a.call({ op: "usage" })).h.usage;
-    expect(u).toMatchObject({ cap: 900 * 1024 * 1024, paired: true });
+    const u = (await usageOf(a));
+    expect(u).toMatchObject({ cap: 1024 * 1024 * 1024, paired: true });
   });
 
   it("reports nearly-full from 90 percent, refuses with `full` when nothing can be released", async () => {
@@ -298,40 +275,39 @@ describe("storage accounting and ceilings", () => {
   });
 
   // WHY every group below is a LINE group (line: true): only chat lines are released under pressure; control groups are exempt (review finding 5).
-  it("releases whole groups, least recently used first, never the one being written, and announces it", async () => {
-    const d = await newDevice();
-    const a = await Conn.open(d.room);
-    await a.auth(d, { firstDevice: true });
-    await inRoom(d.room, (r) => { r.limits.prePairCap = 10_000; });
+  it("releases whole groups, the oldest last message first, never the one being written, and announces it", async () => {
+    const { room, devices, conns } = await makeSet(["a", "b"]);
+    const [a, b] = conns as [Conn, Conn];
+    const d = devices[0]!;
+    await inRoom(room, (r) => { r.limits.setCap = 10_000; });
     await a.call(holdHeader(d, "old", 1, undefined, { line: true }) as any, bytesOf(4_000));
     await a.call(holdHeader(d, "mid", 2, undefined, { line: true }) as any, bytesOf(4_000));
-    await a.call(holdHeader(d, "old", 3, undefined, { line: true }) as any, bytesOf(1_000)); // touches "old" again: "mid" is now least recently used
+    await new Promise((r) => setTimeout(r, 5));
+    await a.call(holdHeader(d, "old", 3, undefined, { line: true }) as any, bytesOf(1_000)); // touches "old" again: "mid" now has the oldest last message
     const r = await a.call(holdHeader(d, "new", 4, undefined, { line: true }) as any, bytesOf(3_000));
     expect(r.h.op).toBe("stored");
     const rel = await a.waitFor("released");
     expect(rel.h).toMatchObject({ g: "mid", throughSeq: 1 });
-    // a device asking for the released stretch gets the gap; the surviving chat is intact
-    a.send({ op: "fetch-after", g: "mid", seq: 0, id: "m" });
-    expect((await a.frames("m"))[0]!.h).toMatchObject({ op: "gap", through: 1 });
-    a.send({ op: "fetch-after", g: "old", seq: 0, id: "o" });
-    expect((await a.frames("o")).filter((m) => m.h.op === "frame")).toHaveLength(2);
+    // another device asking for the released stretch gets the gap; the surviving chat is intact
+    b.send({ op: "fetch-after", g: "mid", seq: 0, id: "m" });
+    expect((await b.frames("m"))[0]!.h).toMatchObject({ op: "gap", through: 1 });
+    b.send({ op: "fetch-after", g: "old", seq: 0, id: "o" });
+    expect((await b.frames("o")).filter((m) => m.h.op === "frame")).toHaveLength(2);
     // new lines for the released chat are accepted and numbered after the mark
     // (round 2: "mid" is a line group, so the later hold must say line:true too; a group's class is fixed by its first hold)
     const again = await a.call(holdHeader(d, "mid", 5, undefined, { line: true }) as any, bytesOf(100));
     expect(again.h).toMatchObject({ op: "stored", seq: 2 });
   });
 
-  it("releases the writer's own groups before another device's (threat model Y-9)", async () => {
+  it("releases by the chat's last message, not by who wrote it", async () => {
     const { room, devices, conns } = await makeSet(["a", "b"]);
     const [a, b] = conns as [Conn, Conn];
     await inRoom(room, (r) => { r.limits.setCap = 10_000; });
     await b.call(holdHeader(devices[1]!, "b-chat", 1, undefined, { line: true }) as any, bytesOf(3_000));   // older, written by b
+    await new Promise((r) => setTimeout(r, 5));
     await a.call(holdHeader(devices[0]!, "a-chat", 1, undefined, { line: true }) as any, bytesOf(3_000));   // newer, written by a
-    await a.call(holdHeader(devices[0]!, "a-new", 2, undefined, { line: true }) as any, bytesOf(6_000));    // needs room: a's own chat goes first
-    const rel = await b.waitFor("released");
-    expect(rel.h.g).toBe("a-chat");
-    b.send({ op: "fetch-after", g: "b-chat", seq: 0, id: "x" });
-    expect((await b.frames("x")).filter((m) => m.h.op === "frame")).toHaveLength(1);
+    await a.call(holdHeader(devices[0]!, "a-new", 2, undefined, { line: true }) as any, bytesOf(6_000));    // needs room: the older chat goes first
+    expect((await b.waitFor("released")).h.g).toBe("b-chat");
   });
 
   it("defence in depth: refuses with `set` (fill: full) if the books ever say the set is full but nothing is releasable", async () => {
@@ -357,15 +333,6 @@ describe("storage accounting and ceilings", () => {
     expect((await a.call(holdHeader(d, "g4", 4) as any, bytesOf(10))).h).toMatchObject({ op: "over-limit", why: "groups" });
   });
 
-  it("drop-group empties a group at once and announces it", async () => {
-    const { room, devices, conns } = await makeSet(["a", "b"]);
-    await conns[0]!.call(holdHeader(devices[0]!, "g1", 1) as any, bytesOf(500));
-    expect((await conns[1]!.call({ op: "drop-group", g: "g1" })).h.op).toBe("ok");
-    expect((await conns[0]!.waitFor("released")).h).toMatchObject({ g: "g1", throughSeq: 1 });
-    expect((await conns[0]!.call({ op: "usage" })).h.usage.bytes).toBe(0);
-    expect((await conns[0]!.call({ op: "drop-group", g: "missing" })).h.reason).toBe("unknown-group");
-    void room;
-  });
 });
 
 describe("per-address limit on creating sets", () => {
@@ -393,35 +360,6 @@ describe("per-address limit on creating sets", () => {
   });
 });
 
-describe("registers (compare-and-swap)", () => {
-  it("creates, reads, rejects a stale token with the current value, and lists changes since a revision", async () => {
-    const { conns } = await makeSet(["a", "b"]);
-    const [a, b] = conns as [Conn, Conn];
-    const v1 = new TextEncoder().encode("one");
-    expect((await a.call({ op: "reg-set", key: "head:v1", expectToken: 0 }, v1)).h).toMatchObject({ op: "reg-ok", token: 1 });
-    // two devices race on a new key: one wins, one conflicts
-    const lost = await b.call({ op: "reg-set", key: "head:v1", expectToken: 0 }, new TextEncoder().encode("two"));
-    expect(lost.h).toMatchObject({ op: "conflict", token: 1 });
-    expect(new TextDecoder().decode(lost.payload)).toBe("one");
-    expect((await b.call({ op: "reg-set", key: "head:v1", expectToken: 1 }, new TextEncoder().encode("two"))).h.token).toBe(2);
-    expect((await a.call({ op: "reg-set", key: "host:v1", expectToken: 0 }, v1)).h.token).toBe(1);
-    const g = await a.call({ op: "reg-get", key: "head:v1" });
-    expect(new TextDecoder().decode(g.payload)).toBe("two");
-    const all = await a.call({ op: "reg-list" });
-    expect(all.h.regs.map((r: any) => r.key).sort()).toEqual(["head:v1", "host:v1"]);
-    const since = await a.call({ op: "reg-list", sinceRev: all.h.rev });
-    expect(since.h.regs).toEqual([]);
-    await b.call({ op: "reg-set", key: "host:v1", expectToken: 1 }, v1);
-    expect((await a.call({ op: "reg-list", sinceRev: all.h.rev })).h.regs.map((r: any) => r.key)).toEqual(["host:v1"]);
-  });
-  it("refuses values over 16 KiB and bad keys", async () => {
-    const { conns } = await makeSet(["a"]);
-    expect((await conns[0]!.call({ op: "reg-set", key: "k", expectToken: 0 }, bytesOf(16 * 1024 + 1))).h).toMatchObject({ op: "over-limit", why: "register" });
-    expect((await conns[0]!.call({ op: "reg-set", key: "bad key!", expectToken: 0 }, bytesOf(1))).h.reason).toBe("bad-header");
-    expect((await conns[0]!.call({ op: "reg-set", key: "k", expectToken: 0 }, bytesOf(16 * 1024))).h.op).toBe("reg-ok");
-  });
-});
-
 describe("device removal", () => {
   it("closes the removed device's connection, refuses its return, and bans re-adding it", async () => {
     const { room, devices, conns } = await makeSet(["a", "b", "c"]);
@@ -442,7 +380,7 @@ describe("device removal", () => {
     await inRoom(room, (r: any) => r.q(`UPDATE roster SET removed=1 WHERE dev=?`, devices[1]!.dev));
     b.send(holdHeader(devices[1]!, "g1", 1), bytesOf(100));
     expect((await b.waitClosed()).code).toBe(4003);
-    expect((await conns[0]!.call({ op: "usage" })).h.usage.bytes).toBe(0);
+    expect((await usageOf(conns[0]!)).bytes).toBe(0);
   });
 
   it("a removed device no longer blocks frames from being dropped", async () => {
@@ -451,9 +389,9 @@ describe("device removal", () => {
     await a.call(holdHeader(devices[0]!, "g1", 1) as any, bytesOf(500));
     await a.call({ op: "received", g: "g1", through: 1 });
     await b.call({ op: "received", g: "g1", through: 1 });
-    expect((await a.call({ op: "usage" })).h.usage.bytes).toBe(500); // c has said nothing: still held
+    expect((await usageOf(a)).bytes).toBe(500); // c has said nothing: still held
     await rosterRemove(a, devices[2]!.dev);
-    expect((await a.call({ op: "usage" })).h.usage.bytes).toBe(0);
+    expect((await usageOf(a)).bytes).toBe(0);
   });
 
   it("refuses to remove an unknown device; removing the last device erases the set", async () => {
@@ -473,7 +411,7 @@ describe("misc", () => {
   it("answers an unknown op with an error instead of dropping the connection", async () => {
     const { conns } = await makeSet(["a"]);
     expect((await conns[0]!.call({ op: "from-the-future" })).h).toMatchObject({ op: "error", reason: "unknown-op" });
-    expect((await conns[0]!.call({ op: "usage" })).h.op).toBe("usage-result");
+    expect((await conns[0]!.call({ op: "presence" })).h.op).toBe("presence-result");
   });
   it("caps the number of devices in a set", async () => {
     // Several signers add.

@@ -1,6 +1,6 @@
 import { runDurableObjectAlarm } from "cloudflare:test";
 import { describe, expect, it } from "vitest";
-import { Conn, bytesOf, holdHeader, inRoom, makeSet, rosterAdd, rosterRemove, rosterRename, stubFor, newDevice, type Device } from "./mesh-helpers";
+import { Conn, bytesOf, holdHeader, inRoom, makeSet, rosterAdd, rosterRemove, rosterRename, stubFor, newDevice, type Device, usageOf } from "./mesh-helpers";
 import { CONTROL_FRAME_TTL_MS, DAY_MS } from "../src/mesh/protocol";
 import { randomHex } from "../src/mesh/auth";
 
@@ -90,9 +90,9 @@ describe("N6: per-writer quotas, per-group caps and a reserve for the roster gro
     await hold(b, devices[1]!, "chat:1", 300, { line: true });
     await hold(b, devices[1]!, "roster", 100);
     await hold(a, devices[0]!, "j1", 50);
-    expect((await a.call({ op: "usage" })).h.usage.bytes).toBe(850);
+    expect((await usageOf(a)).bytes).toBe(850);
     expect((await rosterRemove(a, devices[1]!.dev)).h.op).toBe("ok");
-    expect((await a.call({ op: "usage" })).h.usage.bytes).toBe(150);
+    expect((await usageOf(a)).bytes).toBe(150);
     expect(await inRoom(room, (r) => (r as any).q(`SELECT coalesce(sum(bytes),0) s FROM groups`)[0].s)).toBe(150);
   });
 });
@@ -107,11 +107,11 @@ describe("dead member: control frames expire after 90 days and a returning devic
     const t = await inRoom(room, (r) => Number((r as any).q(`SELECT min(t) t FROM frames`)[0].t));
     await inRoom(room, (r) => { r.now = () => t + CONTROL_FRAME_TTL_MS; });
     await runDurableObjectAlarm(stubFor(room));
-    expect((await a.call({ op: "usage" })).h.usage.bytes).toBe(300);
+    expect((await usageOf(a)).bytes).toBe(300);
     await inRoom(room, (r) => { r.now = () => t + CONTROL_FRAME_TTL_MS + 1; });
     await runDurableObjectAlarm(stubFor(room));
     // frame 1 was written at t, frame 2 a few ms later: only frame 1 is past the period
-    expect((await a.call({ op: "usage" })).h.usage.bytes).toBeLessThanOrEqual(100);
+    expect((await usageOf(a)).bytes).toBeLessThanOrEqual(100);
     const back = await Conn.open(room);
     expect((await back.auth(devices[1]!)).h.r).toBe("ok");
     expect((await fetchAll(back, "roster", 0))[0]!.h).toMatchObject({ op: "gap" });
@@ -123,26 +123,7 @@ describe("dead member: control frames expire after 90 days and a returning devic
     await hold(conns[0]!, devices[0]!, "roster", 200);
     await skew(room, 89 * DAY_MS);
     await runDurableObjectAlarm(stubFor(room));
-    expect((await conns[0]!.call({ op: "usage" })).h.usage.bytes).toBe(200);
-  });
-});
-
-describe("N10: a relay object created by older code is upgraded instead of failing", () => {
-  it("old-shape groups, meets and frames tables work again after the upgrade (hold and meet-open answer normally)", async () => {
-    const { room, devices, conns } = await makeSet(["a", "b"]);
-    await inRoom(room, (r) => {
-      const q = (s: string) => (r as any).q(s);
-      q(`DROP TABLE frames`); q(`DROP TABLE groups`); q(`DROP TABLE meets`);
-      q(`CREATE TABLE frames(g TEXT, seq INTEGER, sz INTEGER, b BLOB, PRIMARY KEY(g,seq)) WITHOUT ROWID`);
-      q(`CREATE TABLE groups(g TEXT PRIMARY KEY, next_seq INTEGER NOT NULL, bytes INTEGER NOT NULL, last_line_at INTEGER NOT NULL, last_touch INTEGER NOT NULL, released_through INTEGER NOT NULL, last_writer TEXT NOT NULL) WITHOUT ROWID`);
-      q(`CREATE TABLE meets(m TEXT PRIMARY KEY, created INTEGER NOT NULL, expires INTEGER NOT NULL) WITHOUT ROWID`);
-      q(`DELETE FROM meta WHERE k='total_bytes'`);
-      (r as any).init(); // what the constructor does on the next wake
-    });
-    expect((await hold(conns[0]!, devices[0]!, "chat:1", 100, { line: true })).h.op).toBe("stored");
-    const mo = await conns[1]!.call({ op: "meet-open", m: randomHex(32) });
-    expect(mo.h.op).toBe("meet-opened");
-    expect(conns[0]!.closeInfo).toBeNull();
+    expect((await usageOf(conns[0]!)).bytes).toBe(200);
   });
 });
 

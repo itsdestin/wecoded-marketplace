@@ -24,7 +24,6 @@ import { routePartykitRequest } from "partyserver";
 import { securityRoutes } from "./security/routes";
 import { isRoomCode, redeemTicket } from "./games/tickets";
 import { checkAlarms, sendAlarms, type Alarm } from "./security/alarms";
-import { handleMeshCreateRequest } from "./mesh/create";
 import { meshHourly } from "./mesh/hourly";
 import { handleMeshMeetRequest, handleMeshRelayRequest } from "./mesh/routes";
 
@@ -236,10 +235,6 @@ export default {
     }
     // Pairing meeting point: same flag and gating (src/mesh/routes.ts handleMeshMeetRequest).
     // Public-mode set creation (challenge + proof): null unless the relay is enabled in "open" mode.
-    if (new URL(req.url).pathname.startsWith("/mesh/create")) {
-      const res = await handleMeshCreateRequest(req, env);
-      if (res) return res;
-    }
     if (new URL(req.url).pathname.startsWith("/mesh/meet/")) {
       const res = await handleMeshMeetRequest(req, env);
       if (res) return res;

@@ -1,14 +1,14 @@
 /// <reference types="vite/client" />
 import { env, runInDurableObject } from "cloudflare:test";
 import { describe, it, expect, vi } from "vitest";
-import { Conn, bytesOf, holdHeader, makeSet, newDevice, inRoom, stubFor, rosterAdd, rosterRemove } from "./mesh-helpers";
+import { Conn, bytesOf, holdHeader, makeSet, newDevice, inRoom, stubFor, rosterAdd, rosterRemove, usageOf } from "./mesh-helpers";
 import { MAX_MESSAGE_BYTES, packMessage } from "../src/mesh/protocol";
 import type { MeshRelayRoom } from "../src/mesh/relay-room";
 
 // Hostile clients against the Mesh relay: replay, forged sender, oversize, wrong set, flood, malformed input,
 // and the no-logging guarantee.
 
-const usage = async (c: Conn) => (await c.call({ op: "usage" })).h.usage;
+const usage = async (c: Conn) => (await usageOf(c));
 
 describe("replay and forgery", () => {
   it("stores a replayed frame once: the same (sender, session, number) comes back as `duplicate`", async () => {
@@ -90,7 +90,7 @@ describe("oversize", () => {
   });
   it("refuses an oversized header (over 8 KiB) even when the length is honest", async () => {
     const { conns } = await makeSet(["a"]);
-    conns[0]!.send({ op: "usage", pad: "x".repeat(9000) });
+    conns[0]!.send({ op: "presence", pad: "x".repeat(9000) });
     expect((await conns[0]!.waitClosed()).code).toBe(4006);
   });
 });
@@ -100,7 +100,7 @@ describe("flood", () => {
     const { room, conns } = await makeSet(["a"]);
     // WHY a frozen room clock: "300 in 10 seconds" must not depend on how fast this machine drains the socket.
     await inRoom(room, (r) => { const t = Date.now(); r.now = () => t; });
-    for (let i = 0; i < 400; i++) conns[0]!.send({ op: "usage" });
+    for (let i = 0; i < 400; i++) conns[0]!.send({ op: "presence" });
     // WHY a long wait: the client sees the close only after it has dispatched the replies already queued, which is slow on a busy machine.
     expect((await conns[0]!.waitClosed(20_000)).code).toBe(4008);
   }, 30_000);
@@ -118,9 +118,9 @@ describe("flood", () => {
   }, 30_000);
   it("one flooding connection does not stop another device's use of the set", async () => {
     const { conns } = await makeSet(["a", "b"]);
-    for (let i = 0; i < 400; i++) conns[0]!.send({ op: "usage" });
+    for (let i = 0; i < 400; i++) conns[0]!.send({ op: "presence" });
     await conns[0]!.waitClosed(20_000);
-    expect((await conns[1]!.call({ op: "usage" })).h.op).toBe("usage-result");
+    expect((await conns[1]!.call({ op: "presence" })).h.op).toBe("presence-result");
   }, 30_000); // WHY 30 s: waitClosed allows 20 s for the relay to hang up on the flood, but vitest's default 5 s cut the test off first on a busy machine
   it("sockets that never answer their challenge are swept and do not exhaust the connection slots", async () => {
     const d = await newDevice();
@@ -173,7 +173,7 @@ describe("malformed input", () => {
   it("well-framed messages with hostile field values never crash the relay or close it with an internal error", async () => {
     const { room, devices } = await makeSet(["a", "b"]);
     const weird: unknown[] = [null, true, false, 0, -1, 1.5, 2 ** 60, NaN, "", "x".repeat(5000), "ff".repeat(32), ["a"], { a: 1 }, [[[[]]]]];
-    const ops = ["hold", "fetch-after", "received", "drop-group", "reg-get", "reg-list", "reg-set", "presence", "pass", "beat", "roster-put", "meet-open", "usage", "does-not-exist"];
+    const ops = ["hold", "fetch-after", "received", "presence", "pass", "roster-put", "meet-open", "does-not-exist"];
     const fields = ["g", "key", "seq", "through", "n", "from", "session", "to", "dev", "signKey", "m", "kind", "signer", "target", "targetKey", "entry", "seen", "at", "expectToken", "sinceRev", "line", "id", "v", "sig"];
     for (const op of ops) {
       const c = await Conn.open(room);
@@ -186,7 +186,7 @@ describe("malformed input", () => {
       // The relay is still answering after the barrage: a clean `usage` round trip.
       const probe = await Conn.open(room);
       await probe.auth(devices[1]!);
-      expect((await probe.call({ op: "usage" })).h.op).toBe("usage-result");
+      expect((await probe.call({ op: "presence" })).h.op).toBe("presence-result");
       const closed = await Promise.race([c.closed, new Promise<null>((r) => setTimeout(() => r(null), 100))]);
       if (closed) expect(closed.code).not.toBe(1011);
     }
@@ -214,7 +214,6 @@ describe("the relay never logs frame bodies, keys or full ids", () => {
       const MARK = "SECRET-FRAME-BODY-0123456789";
       const body = new TextEncoder().encode(MARK);
       await conns[0]!.call(holdHeader(devices[0]!, "chat:marker-group", 1) as any, body);
-      await conns[0]!.call({ op: "reg-set", key: "head:marker-key", expectToken: 0 }, body);
       await conns[0]!.call(holdHeader(devices[1]!, "g", 2) as any, body);                 // forged
       conns[1]!.sendRaw(new Uint8Array(40).fill(0xee));                                      // malformed
       await conns[1]!.waitClosed();
@@ -226,7 +225,7 @@ describe("the relay never logs frame bodies, keys or full ids", () => {
       const logged = spies.flatMap((s) => s.mock.calls.map((c) => c.map(String).join(" "))).join("\n");
       // Sanity: the spy does see the relay (its one "erased" line), so the empty result is meaningful.
       expect(logged).toContain("mesh-relay erased");
-      for (const secret of [MARK, "marker-group", "marker-key", room, devices[0]!.signKey, devices[1]!.signKey, devices[0]!.dev, devices[1]!.dev]) {
+      for (const secret of [MARK, "marker-group", room, devices[0]!.signKey, devices[1]!.signKey, devices[0]!.dev, devices[1]!.dev]) {
         expect(logged).not.toContain(secret);
       }
     } finally { spies.forEach((s) => s.mockRestore()); }

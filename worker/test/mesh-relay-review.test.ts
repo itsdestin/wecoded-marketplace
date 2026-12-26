@@ -5,7 +5,7 @@
 import { env, SELF, createExecutionContext, waitOnExecutionContext, listDurableObjectIds, runDurableObjectAlarm } from "cloudflare:test";
 import { describe, it, expect } from "vitest";
 import worker from "../src/index";
-import { Conn, bytesOf, holdHeader, inRoom, makeSet, newDevice, stubFor, rosterAdd, rosterRemove } from "./mesh-helpers";
+import { Conn, bytesOf, holdHeader, inRoom, makeSet, newDevice, stubFor, rosterAdd, rosterRemove, usageOf } from "./mesh-helpers";
 import { DAY_MS } from "../src/mesh/protocol";
 import { isEd25519Point } from "../src/mesh/auth";
 
@@ -79,13 +79,11 @@ describe("finding 2: the allow-list fails closed and the mode is explicit", () =
 describe("finding 3: the 90-day idle erase never hits a set in use", () => {
   it("a set with a live authenticated socket survives an alarm 91 days on, and keeps its data", async () => {
     const { room: r, devices, conns } = await makeSet(["a"]);
-    await conns[0]!.call({ op: "reg-set", key: "head:v1", expectToken: 0 }, bytesOf(10));
     const base = Date.now();
     await setClock(r, () => base + 91 * DAY_MS);
     await runDurableObjectAlarm(stubFor(r));
     expect(conns[0]!.closeInfo).toBeNull();
-    // (held frames are subject to the separate 30-day rule, so the register is what shows the set was not wiped)
-    expect((await conns[0]!.call({ op: "reg-list" })).h.regs).toHaveLength(1);
+    expect(await inRoom(r, (x) => (x as any).rosterRowCount())).toBe(1);
     // and the next check is a full window away, not immediate
     const next = await inRoom(r, (x) => (x as any).state.storage.getAlarm());
     expect(next).not.toBeNull();
@@ -144,19 +142,6 @@ describe("finding 4: cost and storage guards", () => {
     await runDurableObjectAlarm(stubFor(d.room));
     // the unauthenticated socket is past its deadline and closed, but the object is not erased (no 4004)
     expect((await c.waitClosed()).code).toBe(4002);
-  });
-  it("register bytes count against the set's storage cap and show in usage", async () => {
-    const { room: r, conns } = await makeSet(["a"]);
-    await inRoom(r, (x) => { x.limits.prePairCap = 40_000; });
-    const v = new Uint8Array(16 * 1024).fill(1);
-    expect((await conns[0]!.call({ op: "reg-set", key: "k1", expectToken: 0 }, v)).h.op).toBe("reg-ok");
-    expect((await conns[0]!.call({ op: "reg-set", key: "k2", expectToken: 0 }, v)).h.op).toBe("reg-ok");
-    expect((await conns[0]!.call({ op: "usage" })).h.usage.bytes).toBeGreaterThanOrEqual(32 * 1024);
-    const third = await conns[0]!.call({ op: "reg-set", key: "k3", expectToken: 0 }, v);
-    expect(third.h).toMatchObject({ op: "over-limit", why: "set" });
-    // overwriting an existing register with a same-size value still works (net change is zero)
-    expect((await conns[0]!.call({ op: "reg-set", key: "k1", expectToken: 1 }, v)).h.op).toBe("reg-ok");
-    expect((await conns[0]!.call({ op: "usage" })).h.usage.bytes).toBeLessThanOrEqual(40_000);
   });
   it("the creation limiter fails closed: an error from it, or no limiter at all outside test-open mode, refuses creation", async () => {
     for (const how of ["throws", "missing"]) {
@@ -245,7 +230,7 @@ describe("finding 5: a stranger who knows a room id cannot hold the connection s
     const { room: r, devices, conns } = await makeSet(["a", "b", "c"]);
     await fixClock(r, Date.now());
     for (let i = 0; i < 8; i++) await Conn.open(r); // fills the unauthenticated slots
-    expect((await conns[0]!.call({ op: "usage" })).h.op).toBe("usage-result");
+    expect((await conns[0]!.call({ op: "presence" })).h.op).toBe("presence-result");
     void devices;
   });
   it("(finding 12) an oversized message before authentication closes the socket at once", async () => {

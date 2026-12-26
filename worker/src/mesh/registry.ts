@@ -17,7 +17,7 @@
 //      removal of a lost phone still gets through when the relay is full, and an attacker still cannot push the total further. Overshoot <= 10 GiB.
 //   WORST CASE TOTAL = 100 GiB + 10 GiB + 97.7 GiB = 207.7 GiB, about $41.5 a month at the unconfirmed $0.20. (Unpaired sets alone: at most 97.7 GiB,
 //      about $19.5, and they can never block a paired set: the budget is only spent above the floor.)
-//   A paired set keeps the full 900 MiB cap the app relies on: it is just charged to the budget above its floor.
+//   A paired set keeps the full 1 GiB cap the app relies on: it is just charged to the budget above its floor.
 //   The old comment here claimed an overshoot of "300 MiB per writing set per 30 s"; that described a design that polled the total and is gone.
 import type { Env } from "../types";
 import { MEET_HEX, ROOM_HEX, DAY_MS, isHex } from "./protocol";
@@ -77,7 +77,7 @@ export async function touchRegistered(env: Db, room: string, now: number): Promi
  *    - the whole relay: at most `perHour` (0 = paused: nothing new);
  *    - one network: at most 10% of that (at least 1);
  *    - a lane: only 75% of the cap is open to networks that already created a set this hour; the last quarter is for networks that have not.
- *  HONEST LIMIT: this raises an attacker's cost (many networks, 22 bits of work each, and the lane for newcomers), it does NOT make a lockout
+ *  HONEST LIMIT: this raises an attacker's cost (many networks, and the lane for newcomers), it does NOT make a lockout
  *  impossible: someone with thousands of networks can still use the whole cap. Turnstile (a human check) or creation backed by a sign-in are the
  *  stronger options and are the owner's decision.
  *  An already-listed room is answered first ("exists") without touching any of this. */
@@ -148,7 +148,7 @@ export async function setReservation(env: Db, room: string, want: number, limit:
 }
 
 /** A room whose OBJECT holds a roster is re-listed whatever the ceilings say (review M3): the object is the truth, and refusing it would lock a
- *  live set out. Only called after the caller proved the key (src/mesh/create.ts), so strangers cannot use it to wake objects. */
+ *  live set out. Only the object itself calls it. */
 export async function relistLive(env: Db, room: string, now: number, f: { paired: boolean; bytes: number }): Promise<void> {
   await env.DB.prepare("INSERT OR IGNORE INTO mesh_rooms(room, created_at, last_seen, connected, paired, bytes) VALUES(?,?,?,1,?,?)")
     .bind(room, now, now, f.paired ? 1 : 0, Math.max(0, Math.floor(f.bytes))).run();

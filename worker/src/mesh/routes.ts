@@ -9,6 +9,7 @@
 // WHY THIS RUNS BEFORE THE HONO ROUTER (same reason as the games rooms in index.ts): the CORS
 // middleware would try to add headers to a WebSocket (101) response, which is immutable.
 import type { Env } from "../types";
+import { registerFromUpgrade } from "./create";
 import { meetLive, touchRegistered } from "./registry";
 import { meshCount } from "./metrics";
 import { CLOSE_VERSION_REFUSED, MEET_HEX, MESH_MIN_PROTOCOL_VERSION, MESH_PROTOCOL_VERSION, ROOM_HEX, isHex } from "./protocol";
@@ -19,9 +20,9 @@ const PATH = /^\/mesh\/relay\/([^/]+)$/;
  *  room", so a typo or a dropped variable silently turned a locked-down test relay into a public one.
  *    "off"        nothing is reachable.
  *    "allowlist"  only rooms named in MESH_ALLOWED_ROOMS; empty or missing list = NO room (fails closed).
- *    "open"       the PUBLIC relay: any set may use it, but only after it was created through src/mesh/create.ts (proof of
- *                 key + proof-of-work + per-address and global limits) and so is listed in the D1 registry. Needs its own
- *                 rate-limit bindings and MESH_CHALLENGE_SECRET; without them it refuses (fails closed). Production keeps "off".
+ *    "open"       the PUBLIC relay: any set may use it, but only after its first device's first connection
+ *                 carried a signed proof (src/mesh/create.ts: per-address and global limits) that listed it in the D1
+ *                 registry. Needs its own rate-limit bindings and MESH_CHALLENGE_SECRET; without them it refuses (fails closed). Production keeps "off".
  *    "test-open"  any well-formed room, no limiter required. Set ONLY in [env.test] (a test pins that production
  *                 config never contains it); the suite needs fresh random rooms.
  *  A missing mode is "allowlist" (closed with an empty list); any other word is "off". */
@@ -152,6 +153,7 @@ export async function handleMeshRelayRequest(req: Request, env: Env): Promise<Re
   const mode = meshMode(env);
   // Public mode keys on the /64 (addressKey); the earlier modes keep the full address, exactly as before.
   const ip = mode === "open" ? addressKey(req.headers.get("CF-Connecting-IP")) : (req.headers.get("CF-Connecting-IP") ?? "");
+  let unlisted = false;
   if (mode === "open") {
     // Public mode: the per-address limit comes FIRST (it answers the same for every room, so it reveals nothing), so a flood of
     // guessed room ids cannot become a flood of database reads. Then the registry decides: an unlisted room is a plain 404 and
@@ -161,7 +163,8 @@ export async function handleMeshRelayRequest(req: Request, env: Env): Promise<Re
     if (g === "unavailable") { meshCount(env, "refusal", "unavailable"); return new Response("relay unavailable", { status: 503 }); }
     const isListed = await listed(env, room);
     if (isListed === "unavailable") { meshCount(env, "refusal", "unavailable"); return new Response("relay unavailable", { status: 503 }); }
-    if (!isListed) return null;
+    unlisted = !isListed;
+    if (unlisted && !req.headers.get("Mesh-Create")) return null;
   } else if (!roomAllowed(env, room)) return null;
   if (req.method !== "GET" || req.headers.get("Upgrade")?.toLowerCase() !== "websocket") {
     return new Response("expected a websocket upgrade", { status: 426 });
@@ -188,6 +191,10 @@ export async function handleMeshRelayRequest(req: Request, env: Env): Promise<Re
     meshCount(env, "connection");
   }
 
+  if (unlisted) {
+    const refused = await registerFromUpgrade(req, env, room);
+    if (refused) return refused;
+  }
   const stub = env.MESH_RELAY.get(env.MESH_RELAY.idFromName(room));
   const fwd = new Request("https://mesh-relay.internal/connect", req);
   // WHY set (not append) and delete first: the room object trusts these headers; only this code may write them.

@@ -1,6 +1,6 @@
 import { env, runInDurableObject, runDurableObjectAlarm } from "cloudflare:test";
 import { describe, it, expect } from "vitest";
-import { Conn, bytesOf, holdHeader, makeSet, newDevice, inRoom, stubFor } from "./mesh-helpers";
+import { Conn, bytesOf, holdHeader, makeSet, newDevice, inRoom, stubFor, usageOf } from "./mesh-helpers";
 import { MeshRelayRoom } from "../src/mesh/relay-room";
 import { DAY_MS, packMessage } from "../src/mesh/protocol";
 
@@ -23,7 +23,7 @@ describe("holding for an offline device", () => {
     expect(got.filter((m) => m.h.op === "frame").map((m) => [m.h.seq, text(m)])).toEqual([[1, "m1"], [2, "m2"], [3, "m3"]]);
     await a.call({ op: "received", g: "chat:1", through: 3 });
     await back.call({ op: "received", g: "chat:1", through: 3 });
-    expect((await a.call({ op: "usage" })).h.usage.bytes).toBe(0);
+    expect((await usageOf(a)).bytes).toBe(0);
   });
 
   it("expires a chat's held frames 30 days after its last line", async () => {
@@ -33,10 +33,10 @@ describe("holding for an offline device", () => {
     const t = Date.now();
     await inRoom(room, (r) => { r.now = () => t + 30 * DAY_MS - 1000; });
     await runDurableObjectAlarm(stubFor(room));
-    expect((await a.call({ op: "usage" })).h.usage.bytes).toBe(500);
+    expect((await usageOf(a)).bytes).toBe(500);
     await inRoom(room, (r) => { r.now = () => t + 30 * DAY_MS + 1000; });
     await runDurableObjectAlarm(stubFor(room));
-    expect((await a.call({ op: "usage" })).h.usage.bytes).toBe(0);
+    expect((await usageOf(a)).bytes).toBe(0);
   });
 
   it("at the cap the sender is told loudly (over-limit, fill full) and nothing is dropped quietly", async () => {
@@ -50,7 +50,7 @@ describe("holding for an offline device", () => {
     const r = await a.call(holdHeader(d, "big", 2, undefined, line) as any, bytesOf(10_001));
     expect(r.h).toMatchObject({ op: "over-limit" });
     expect(r.h.why).toBe("group");
-    expect((await a.call({ op: "usage" })).h.usage.bytes).toBe(6000);
+    expect((await usageOf(a)).bytes).toBe(6000);
   });
 
   it("survives a restart of the room: everything already answered `stored` is still there", async () => {
@@ -62,10 +62,9 @@ describe("holding for an offline device", () => {
       const fresh = new MeshRelayRoom(state, env as any);
       const ws = state.getWebSockets().find((w) => (w.deserializeAttachment() as any)?.dev === devices[1]!.dev)!;
       await fresh.webSocketMessage(ws, packMessage({ op: "fetch-after", g: "chat:1", seq: 0, id: "f" }));
-      await fresh.webSocketMessage(ws, packMessage({ op: "usage", id: "u" }));
     });
     expect(text(await b.waitFor((m) => m.h.id === "f" && m.h.op === "frame"))).toBe("kept");
-    expect((await b.waitFor((m) => m.h.id === "u")).h.usage.holding).toBe(false); // the switch also survived
+    expect((await usageOf(b)).holding).toBe(false); // the switch also survived
   });
 });
 
@@ -73,7 +72,7 @@ describe("per-set relay on/off switch", () => {
   it("is on by default; off refuses new holds by name, keeps held frames deliverable, and on resumes", async () => {
     const { devices, conns } = await makeSet(["a", "b"]);
     const [a, b] = conns as [Conn, Conn];
-    expect((await a.call({ op: "usage" })).h.usage.holding).toBe(true);
+    expect((await usageOf(a)).holding).toBe(true);
     await a.call(holdHeader(devices[0]!, "chat:1", 1, undefined, line) as any, new TextEncoder().encode("before"));
     expect((await a.call({ op: "holding", on: false })).h.op).toBe("ok");
     expect((await b.waitFor("holding-changed")).h).toMatchObject({ on: false, by: devices[0]!.dev });
@@ -105,7 +104,7 @@ describe("per-set relay on/off switch", () => {
     expect((await conns[0]!.call({ op: "holding", on: "no" as any })).h).toMatchObject({ op: "refused", reason: "bad-header" });
   });
 
-  it("a device outside the set cannot read, switch or delete another set's held frames", async () => {
+  it("a device outside the set cannot read or switch another set's held frames", async () => {
     const one = await makeSet(["a", "b"]);
     const two = await makeSet(["x", "y"]);
     await one.conns[0]!.call(holdHeader(one.devices[0]!, "chat:1", 1, undefined, line) as any, new TextEncoder().encode("secret"));
@@ -115,9 +114,7 @@ describe("per-set relay on/off switch", () => {
     // and a member of set two sees only set two's rooms: set one's group is invisible there
     two.conns[0]!.send({ op: "fetch-after", g: "chat:1", seq: 0, id: "f" });
     expect((await two.conns[0]!.frames("f")).map((m) => m.h.op)).toEqual(["frames-end"]);
-    two.conns[0]!.send({ op: "drop-group", g: "chat:1", id: "d" });
-    expect((await two.conns[0]!.waitFor((m) => m.h.id === "d")).h).toMatchObject({ op: "refused", reason: "unknown-group" });
     await two.conns[0]!.call({ op: "holding", on: false });
-    expect((await one.conns[0]!.call({ op: "usage" })).h.usage).toMatchObject({ holding: true, bytes: 6 });
+    expect((await usageOf(one.conns[0]!))).toMatchObject({ holding: true, bytes: 6 });
   });
 });

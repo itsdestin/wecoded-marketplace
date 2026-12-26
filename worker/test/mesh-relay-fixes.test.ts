@@ -1,6 +1,6 @@
 import { runDurableObjectAlarm } from "cloudflare:test";
 import { describe, expect, it } from "vitest";
-import { Conn, bytesOf, holdHeader, inRoom, joinMeeting, makeSet, newDevice, newMeetId, openMeeting, rosterAdd, rosterPut, rosterRename, rosterRemove, stubFor } from "./mesh-helpers";
+import { Conn, bytesOf, holdHeader, inRoom, joinMeeting, makeSet, newDevice, newMeetId, openMeeting, rosterAdd, rosterPut, rosterRename, rosterRemove, stubFor, usageOf } from "./mesh-helpers";
 import { DAY_MS, FIRST_STATEMENT_SKEW_MS, MEET_MAX_GUEST_CONNECTS, MEET_MAX_HOST_MESSAGE_BYTES, MEET_MAX_MESSAGE_BYTES, MEET_MAX_OPEN_PER_DEVICE, MEET_OPENS_PER_DEVICE_HOUR, ROSTER_MAX_PER_SIGNER, ROSTER_MAX_PER_SIGNER_HOUR, ROSTER_MAX_SEEN } from "../src/mesh/protocol";
 import { randomHex } from "../src/mesh/auth";
 
@@ -98,7 +98,7 @@ describe("finding 5: control groups (roster) are never dropped by the 30-day rul
     expect((await conns[0]!.call(holdHeader(devices[0]!, "g", 2, undefined, { line: true }) as any, bytesOf(100))).h).toMatchObject({ op: "refused", reason: "group-class" });
     await skew(room, 31 * DAY_MS);
     await runDurableObjectAlarm(stubFor(room));
-    expect((await conns[0]!.call({ op: "usage" })).h.usage.bytes).toBe(100);
+    expect((await usageOf(conns[0]!)).bytes).toBe(100);
   });
   it("when the set is full, line groups are released but the control group is not", async () => {
     const { room, devices, conns } = await makeSet(["a", "b"]);
@@ -108,16 +108,16 @@ describe("finding 5: control groups (roster) are never dropped by the 30-day rul
     await a.call(holdHeader(devices[0]!, "chat:1", 2, undefined, { line: true }) as any, bytesOf(400));
     const r = await a.call(holdHeader(devices[0]!, "chat:2", 3, undefined, { line: true }) as any, bytesOf(300));
     expect(r.h.op).toBe("stored");
-    a.send({ op: "fetch-after", g: "roster", seq: 0, id: "r" });
-    expect((await a.frames("r")).filter((m) => m.h.op === "frame")).toHaveLength(1);
-    a.send({ op: "fetch-after", g: "chat:1", seq: 0, id: "c" });
-    expect((await a.frames("c"))[0]!.h.op).toBe("gap");
+    conns[1]!.send({ op: "fetch-after", g: "roster", seq: 0, id: "r" });
+    expect((await conns[1]!.frames("r")).filter((m) => m.h.op === "frame")).toHaveLength(1);
+    conns[1]!.send({ op: "fetch-after", g: "chat:1", seq: 0, id: "c" });
+    expect((await conns[1]!.frames("c"))[0]!.h.op).toBe("gap");
     // and with only control data filling the set, a new write is refused rather than evicting it
     await a.call(holdHeader(devices[0]!, "roster", 4) as any, bytesOf(250));
     const full = await a.call(holdHeader(devices[0]!, "chat:3", 5, undefined, { line: true }) as any, bytesOf(500));
     expect(full.h.op).toBe("over-limit");
-    a.send({ op: "fetch-after", g: "roster", seq: 0, id: "r2" });
-    expect((await a.frames("r2")).filter((m) => m.h.op === "frame")).toHaveLength(2);
+    conns[1]!.send({ op: "fetch-after", g: "roster", seq: 0, id: "r2" });
+    expect((await conns[1]!.frames("r2")).filter((m) => m.h.op === "frame")).toHaveLength(2);
   });
 });
 

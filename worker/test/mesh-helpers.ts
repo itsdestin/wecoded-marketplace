@@ -187,3 +187,5 @@ export async function joinMeeting(m: string, role: "host" | "guest", ticket?: st
   const first = await c.waitFor((x) => x.h.op === "meet-joined" || x.h.op === "refused");
   return { c, first };
 }
+/** The set's size and state, once everything `c` sent before this has been handled. */
+export const usageOf = async (c: Conn) => { await c.call({ op: "presence" }); return inRoom(c.room, (r: any) => r.usage()); };
