@@ -5,9 +5,9 @@
 //
 // ---- THE MONEY ARITHMETIC (public mode), second review. PRICE IS UNCONFIRMED: assumed $0.20 per GiB-month of Durable Object SQLite storage (the
 //      design's own "100 GB is about $20 a month" uses it); confirm against the account's plan before switching on.
-//   Defaults: 100,000 sets, a 100 GiB byte budget, a free floor of 1 MiB per set, 8 MiB reservation chunks.
+//   Defaults: 100,000 sets, a 100 GiB byte budget, a free floor of 1 MiB per set, 1 MiB reservation chunks.
 //   HOW BYTES ARE COUNTED: a set stores the first 1 MiB (PUBLIC_UNPAIRED_CAP_BYTES, the "floor") without asking anyone. Every byte above the floor
-//      must first be RESERVED from the relay-wide budget, in 8 MiB chunks, atomically (`reserveBytes`: the registry total is checked and raised in
+//      must first be RESERVED from the relay-wide budget, in 1 MiB chunks, atomically (`reserveBytes`: the registry total is checked and raised in
 //      one statement). A set reserves BEFORE it stores and gives back only AFTER bytes are freed (whole chunks at once, anything left by a trailing
 //      alarm 10 minutes later), so the registry total is never behind the truth, even when a set uploads and then goes silent.
 //   THEREFORE (a hard bound, not an estimate):  stored bytes <= reserved bytes + sets x floor.
@@ -31,8 +31,9 @@ export const UNCONNECTED_TTL_MS = 60 * 60_000;
 export const LAST_SEEN_THROTTLE_MS = 60 * 60_000;
 /** What an unpaired set may hold at the public relay (see the arithmetic above). */
 export const PUBLIC_UNPAIRED_CAP_BYTES = 1024 * 1024;
-/** Byte reservations are taken in chunks this big (one registry write per chunk, not per frame). */
-export const RESERVE_CHUNK_BYTES = 8 * 1024 * 1024;
+/** Byte reservations are taken in chunks this big (one registry write per chunk, not per frame). WHY no bigger than the floor: a set that
+ *  stores one byte over it takes a whole chunk, so a bigger chunk lets the budget be filled with a fraction of the upload. */
+export const RESERVE_CHUNK_BYTES = 1024 * 1024;
 /** Roster-group holds may reserve up to this multiple of the byte budget (see the arithmetic above). */
 export const EXEMPT_CEILING_FACTOR = 1.1;
 /** The trailing settle of a reservation: armed whenever the reservation differs from what is needed, so the final value is always sent. */

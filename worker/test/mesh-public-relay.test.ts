@@ -10,7 +10,7 @@ import { DAY_MS } from "../src/mesh/protocol";
 import { createMessage } from "../src/mesh/create";
 import { MeshRelayRoom } from "../src/mesh/relay-room";
 import { DEFAULT_SWEEP_BATCH, sweepBatch } from "../src/mesh/registry";
-import { DEFAULT_MAX_BYTES, DEFAULT_MAX_SETS, PUBLIC_UNPAIRED_CAP_BYTES, reportRoom, sweepRegistry } from "../src/mesh/registry";
+import { DEFAULT_MAX_BYTES, DEFAULT_MAX_SETS, PUBLIC_UNPAIRED_CAP_BYTES, RESERVE_CHUNK_BYTES, reportRoom, sweepRegistry } from "../src/mesh/registry";
 import { _resetListedCacheForTests, addressKey, networkPrefix, stripInternalHeaders } from "../src/mesh/routes";
 import { SET_CAP_BYTES } from "../src/mesh/protocol";
 import { meshHourly } from "../src/mesh/hourly";
@@ -450,8 +450,8 @@ describe("M2: the byte budget", () => {
     const total = Number((await env.DB.prepare("SELECT bytes FROM mesh_totals").first<any>()).bytes);
     const stored = await inRoom(room, (r: any) => r.totalBytes());
     expect(stored).toBe(40_000_000);
-    expect(total).toBeGreaterThanOrEqual(stored - PUBLIC_UNPAIRED_CAP_BYTES);            // never behind the truth (the first 10 MiB is the free floor)
-    expect(total % (8 * 1024 * 1024)).toBe(0);                                          // whole chunks
+    expect(total).toBeGreaterThanOrEqual(stored - PUBLIC_UNPAIRED_CAP_BYTES);            // never behind the truth (the free floor)
+    expect(total % (RESERVE_CHUNK_BYTES)).toBe(0);                                          // whole chunks
     // the data is delivered/dropped while nobody is connected, then ONLY the trailing alarm runs
     await inRoom(room, (r: any) => { r.sql.exec("DELETE FROM frames"); r.sql.exec("UPDATE groups SET bytes=0"); r.metaSet("total_bytes", 0); const base = Date.now(); r.now = () => base + 11 * 60_000; });
     await inRoom(room, (r) => r.alarm());
@@ -695,7 +695,7 @@ describe("fourth pass: the lock", () => {
     const r11 = await c.waitFor((m) => m.h.id === "h11"), r12 = await c.waitFor((m) => m.h.id === "h12");
     expect(r11.h).toMatchObject({ op: "stored", seq: 11 });
     expect(r12.h).toMatchObject({ op: "stored", seq: 12 });
-    expect(await roomBytes(set.room)).toBe(8 * 1024 * 1024);                   // reserved once, not twice
+    expect(await roomBytes(set.room)).toBe(2 * RESERVE_CHUNK_BYTES);                   // reserved once, not twice
   });
   it("a device removed while its hold waits for the reservation gets nothing stored and is closed as removed", async () => {
     const set = await pairedOpenSet();
@@ -717,11 +717,11 @@ describe("fourth pass: the lock", () => {
     const c = set.conns[0]!, d = set.devices[0]!;
     const first = await c.call(holdHeader(d, "chat:1", 11, undefined, { line: true }) as any, bytesOf(1_000_000));
     expect(first.h).toMatchObject({ op: "refused", reason: "registry-unavailable" });   // the object could not tell; the app keeps the frame
-    expect(await roomBytes(set.room)).toBe(8 * 1024 * 1024);                              // the registry did take it; the alarm (not a quick retry) re-sends the object's figure
+    expect(await roomBytes(set.room)).toBe(RESERVE_CHUNK_BYTES);                              // the registry did take it; the alarm (not a quick retry) re-sends the object's figure
     const again = await c.call(holdHeader(d, "chat:1", 11, undefined, { line: true }) as any, bytesOf(1_000_000));
     expect(again.h.op).toBe("stored");
-    expect(await roomBytes(set.room)).toBe(8 * 1024 * 1024);                              // the same value, not 16 MiB
-    expect(await totalBytes()).toBe(8 * 1024 * 1024);
+    expect(await roomBytes(set.room)).toBe(RESERVE_CHUNK_BYTES);                              // the same value, not twice that
+    expect(await totalBytes()).toBe(RESERVE_CHUNK_BYTES);
   });
   it("registry down is a DIFFERENT answer from 'relay full'", async () => {
     const set = await pairedOpenSet();
@@ -779,14 +779,14 @@ describe("fourth pass: the lock", () => {
     await env.DB.prepare("DELETE FROM mesh_rooms WHERE room=?").bind(set.room).run();
     const r = await set.conns[0]!.call(holdHeader(set.devices[0]!, "chat:1", 11, undefined, { line: true }) as any, bytesOf(1_000_000));
     expect(r.h.op).toBe("stored");
-    expect(await rowOf(set.room)).toMatchObject({ connected: 1, paired: 1, bytes: 8 * 1024 * 1024 });
+    expect(await rowOf(set.room)).toMatchObject({ connected: 1, paired: 1, bytes: RESERVE_CHUNK_BYTES });
   });
   it("a room re-created while its object still holds a reservation gets the object's figure written in (no understated total)", async () => {
     const set = await pairedOpenSet();
     await fillToFloor(set);
     await set.conns[0]!.call(holdHeader(set.devices[0]!, "chat:1", 11, undefined, { line: true }) as any, bytesOf(1_000_000));
     const held = await inRoom(set.room, (r: any) => r.reservedNow());
-    expect(held).toBe(8 * 1024 * 1024);
+    expect(held).toBe(RESERVE_CHUNK_BYTES);
     await env.DB.prepare("DELETE FROM mesh_rooms WHERE room=?").bind(set.room).run();
     expect(await totalBytes()).toBe(0);
     expect((await create(set.devices[0]!)).status).toBe(101);                            // the first device re-lists with its proof
@@ -912,7 +912,7 @@ describe("fifth pass: nothing released before a reservation, bounded calls, late
     expect(r.h).toMatchObject({ op: "refused", reason: "registry-unavailable" });
     expect(await inRoom(set.room, (x: any) => x.metaNum("reserve_dirty", 0))).toBe(1);
     await sleep(700);                                                                    // the late write lands: the registry now holds a chunk the object does not believe in
-    expect(await roomBytes(set.room)).toBe(8 * 1024 * 1024);
+    expect(await roomBytes(set.room)).toBe(RESERVE_CHUNK_BYTES);
     await useDb(set.room, env.DB);
     await inRoom(set.room, (x) => { const base = Date.now(); x.now = () => base + 11 * 60_000; });
     await inRoom(set.room, (x) => x.alarm());

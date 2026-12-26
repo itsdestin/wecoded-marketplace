@@ -599,7 +599,7 @@ export class MeshRelayRoom {
     if (Number(grp.bytes) + size > this.cap()) return void this.send(ws, { op: "over-limit", ...idf, why: "group", fill: this.fillOf(this.totalBytes()) });
     // WHY the RESERVATION is the LAST check before anything changes (second review M1/S4, third review S-A): the relay-wide byte total is the sum of what
     // sets have reserved, and a set reserves BEFORE it stores. The first PUBLIC_UNPAIRED_CAP_BYTES of every set need no reservation (a guaranteed floor);
-    // above it, bytes are reserved in 8 MiB chunks, atomically against the ceiling (roster-group holds may go to 110% of it, so a removal still gets
+    // above it, bytes are reserved in 1 MiB chunks, atomically against the ceiling (roster-group holds may go to 110% of it, so a removal still gets
     // through). The amount asked for is an upper bound of what the set will hold after this write (releasing chat lines can only lower it). A hold that is
     // a duplicate, over a quota or otherwise refused never reaches here, so it costs no database call.
     if (this.mode === "open") {
