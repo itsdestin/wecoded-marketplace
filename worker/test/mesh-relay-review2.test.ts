@@ -17,12 +17,12 @@ const hold = (c: Conn, d: Device, g: string, size: number, extra: object = {}) =
 const fetchAll = async (c: Conn, g: string, seq = 0) => { const id = randomHex(4); c.send({ op: "fetch-after", g, seq, id }); return c.frames(id); };
 
 describe("N5: the roster group's class is fixed by its name", () => {
-  it("a member cannot make `roster` a line group: line:true is refused and the frames survive 29 days", async () => {
+  it("a member cannot make `roster` a line group: line:true is refused and the frames survive 31 days", async () => {
     const { room, devices, conns } = await makeSet(["a", "b", "c"]);
     const [a, b] = conns as [Conn, Conn, Conn];
     expect((await hold(a, devices[0]!, "roster", 300)).h.op).toBe("stored");
     expect((await hold(b, devices[1]!, "roster", 100, { line: true })).h).toMatchObject({ op: "refused", reason: "control-group" });
-    await skew(room, 29 * DAY_MS);
+    await skew(room, 31 * DAY_MS);
     await runDurableObjectAlarm(stubFor(room));
     const back = await Conn.open(room);
     expect((await back.auth(devices[2]!)).h.r).toBe("ok");
@@ -97,8 +97,7 @@ describe("N6: per-writer quotas, per-group caps and a reserve for the roster gro
   });
 });
 
-describe("dead member: control frames expire after 30 days and a returning device is told with a gap", () => {
-  it("is kept no longer than a chat's lines", () => { expect(CONTROL_FRAME_TTL_MS).toBe(30 * DAY_MS); });
+describe("dead member: control frames expire after 90 days and a returning device is told with a gap", () => {
   it("keeps a roster frame to the last millisecond of the period, then releases it; a device that never acknowledged gets a gap", async () => {
     const { room, devices, conns } = await makeSet(["a", "b"]);
     const [a, b] = conns as [Conn, Conn];
@@ -122,7 +121,7 @@ describe("dead member: control frames expire after 30 days and a returning devic
   it("an ordinary frame the dead device would still have acknowledged is untouched before the period ends", async () => {
     const { room, devices, conns } = await makeSet(["a", "b"]);
     await hold(conns[0]!, devices[0]!, "roster", 200);
-    await skew(room, 29 * DAY_MS);
+    await skew(room, 89 * DAY_MS);
     await runDurableObjectAlarm(stubFor(room));
     expect((await usageOf(conns[0]!)).bytes).toBe(200);
   });

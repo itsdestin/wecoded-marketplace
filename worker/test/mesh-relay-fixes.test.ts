@@ -74,35 +74,29 @@ describe("finding 4: per-device roster limits, and the first statement must be f
 });
 
 describe("finding 5: control groups (roster) are never dropped by the 30-day rule or by set-full release", () => {
-  it("a group that never carried a chat line keeps its frames 29 days for an offline device, and lets them go after 30 like a chat's", async () => {
+  it("a group that never carried a chat line keeps its frames 31+ days, and an offline device fetches them", async () => {
     const { room, devices, conns } = await makeSet(["a", "b"]);
     const [a, b] = conns as [Conn, Conn];
     await a.call(holdHeader(devices[0]!, "roster", 1) as any, bytesOf(300));
     await a.call(holdHeader(devices[0]!, "chat:x", 2, undefined, { line: true }) as any, bytesOf(300));
     b.ws.close(1000, "offline");
     await b.closed;
-    await skew(room, 29 * DAY_MS);
+    await skew(room, 31 * DAY_MS);
     await runDurableObjectAlarm(stubFor(room));
     const back = await Conn.open(room);
     expect((await back.auth(devices[1]!)).h.r).toBe("ok");
     back.send({ op: "fetch-after", g: "roster", seq: 0, id: "r" });
     expect((await back.frames("r")).filter((m) => m.h.op === "frame")).toHaveLength(1);
     back.send({ op: "fetch-after", g: "chat:x", seq: 0, id: "c" });
-    expect((await back.frames("c")).filter((m) => m.h.op === "frame")).toHaveLength(1);
-    await skew(room, 31 * DAY_MS);
-    await runDurableObjectAlarm(stubFor(room));
-    back.send({ op: "fetch-after", g: "roster", seq: 0, id: "r2" });
-    expect((await back.frames("r2"))[0]!.h).toMatchObject({ op: "gap" });
-    back.send({ op: "fetch-after", g: "chat:x", seq: 0, id: "c2" });
-    expect((await back.frames("c2"))[0]!.h).toMatchObject({ op: "gap" });
+    expect((await back.frames("c"))[0]!.h).toMatchObject({ op: "gap" }); // the line group is still let go on schedule
   });
   // CHANGED in review round 2 (N5): this test used to pin "a group first held without line and later with line becomes a line group (expires)",
   // which let any member turn the roster group into a purgeable one. The first hold now decides the class for good; a later change is refused.
-  it("a group first held without line stays a control group: a later line:true is refused and the frames are not expired at 29 days", async () => {
+  it("a group first held without line stays a control group: a later line:true is refused and the frames are not expired at 31 days", async () => {
     const { room, devices, conns } = await makeSet(["a"]);
     await conns[0]!.call(holdHeader(devices[0]!, "g", 1) as any, bytesOf(100));
     expect((await conns[0]!.call(holdHeader(devices[0]!, "g", 2, undefined, { line: true }) as any, bytesOf(100))).h).toMatchObject({ op: "refused", reason: "group-class" });
-    await skew(room, 29 * DAY_MS);
+    await skew(room, 31 * DAY_MS);
     await runDurableObjectAlarm(stubFor(room));
     expect((await usageOf(conns[0]!)).bytes).toBe(100);
   });
