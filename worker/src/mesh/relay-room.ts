@@ -22,7 +22,7 @@ import {
   ABANDON_MS, DEVICE_HEX, FETCH_PAGE_BYTES, GROUP_TTL_MS, KEY_HEX, MAX_DEVICES, MAX_FRAME_BYTES, MAX_GROUPS,
   MAX_MESSAGE_BYTES, MAX_SESSIONS_PER_DEVICE, MAX_SOCKETS_PER_DEVICE, MAX_UNAUTH_PER_ADDRESS, MAX_UNAUTH_SOCKETS, MESH_MIN_PROTOCOL_VERSION,
   MESH_PROTOCOL_VERSION, NEARLY_FULL_FRACTION, SILENT_SOCKET_MS, NONCE_HEX, OUT_WINDOW_BYTES, PRE_PAIR_CAP_BYTES,
-  DAY_MS, FRAME_OVERHEAD_BYTES, RATE_MAX_MESSAGES, RATE_WINDOW_MS, SET_HOLDS_PER_DAY, SET_HOLD_BURST, SET_ROWS_READ_PER_UNIT, ROOM_HEX, SESSION_HEX, SET_CAP_BYTES,
+  DAY_MS, FILES_CAP_BYTES, FRAME_OVERHEAD_BYTES, RATE_MAX_MESSAGES, RATE_WINDOW_MS, SET_HOLDS_PER_DAY, SET_HOLD_BURST, SET_ROWS_READ_PER_UNIT, ROOM_HEX, SESSION_HEX, SET_CAP_BYTES,
   CLOSE_MEET_ENDED, CLOSE_MEET_REFUSED, MEET_HEX, MEET_JOIN_DEADLINE_MS, MEET_LIFETIME_MS, MEET_MAX_GUEST_CONNECTS, MEET_MAX_MESSAGES,
   MEET_MAX_HOST_MESSAGE_BYTES, MEET_MAX_MESSAGE_BYTES, MEET_MAX_OPEN_PER_DEVICE, MEET_MAX_OPEN_PER_ROOM, MEET_MAX_SOCKETS, MEET_MAX_TOTAL_BYTES, MEET_OPENS_PER_DEVICE_HOUR, MEET_OPENS_PER_ROOM_HOUR, MEET_RATE_MAX_MESSAGES,
   FIRST_STATEMENT_SKEW_MS, MAX_KNOWN_KEYS, ROSTER_MAX_PER_SIGNER, ROSTER_MAX_PER_SIGNER_HOUR, ROSTER_MAX_SEEN,
@@ -70,7 +70,7 @@ export interface MeshLimits {
   setCap: number; prePairCap: number; maxGroups: number; maxFrame: number; outWindowBytes: number;
   // Per-writer / per-group quotas (review 2, N6). Instance fields so tests can exercise them without writing hundreds of MiB.
   otherGroupBytes: number; otherWriterBytes: number; otherWriterFrames: number; rosterWriterBytes: number; rosterWriterFrames: number;
-  holdBurst: number; holdsPerDay: number; rowsPerUnit: number;
+  holdBurst: number; holdsPerDay: number; rowsPerUnit: number; filesCap: number;
 }
 
 /** WHY the relay has NO mutual-removal policy (third review, finding 8): the app decides what two simultaneous removals mean (and may change its
@@ -103,7 +103,7 @@ export class MeshRelayRoom {
   // Not state: replaceable by tests, rebuilt from env on every construction.
   limits: MeshLimits = { setCap: SET_CAP_BYTES, prePairCap: PRE_PAIR_CAP_BYTES, maxGroups: MAX_GROUPS, maxFrame: MAX_FRAME_BYTES, outWindowBytes: OUT_WINDOW_BYTES,
     otherGroupBytes: OTHER_GROUP_MAX_BYTES, otherWriterBytes: OTHER_WRITER_MAX_BYTES, otherWriterFrames: OTHER_WRITER_MAX_FRAMES, rosterWriterBytes: ROSTER_WRITER_MAX_BYTES, rosterWriterFrames: ROSTER_WRITER_MAX_FRAMES,
-    holdBurst: SET_HOLD_BURST, holdsPerDay: SET_HOLDS_PER_DAY, rowsPerUnit: SET_ROWS_READ_PER_UNIT };
+    holdBurst: SET_HOLD_BURST, holdsPerDay: SET_HOLDS_PER_DAY, rowsPerUnit: SET_ROWS_READ_PER_UNIT, filesCap: FILES_CAP_BYTES };
   createLimiter: CreateLimiter | undefined;
   now: () => number = () => Date.now();
   // Read from env on construction; a test may replace it. Decides whether a missing/failed limiter refuses (anything but test-open).
@@ -394,6 +394,7 @@ export class MeshRelayRoom {
         case "hold": return await this.hold(ws, a, h, m.payload);
         case "fetch-after": return this.fetchAfter(ws, a, h);
         case "received": return this.received(ws, a, h);
+        case "drop": return this.drop(ws, a, h);
         case "presence": return this.send(ws, { op: "presence-result", ...this.idOf(h), devices: this.onlineDevices() });
         case "pass": return this.pass(ws, a, h, m.payload);
         case "roster-put": return await this.rosterPut(ws, a, h);
@@ -598,7 +599,9 @@ export class MeshRelayRoom {
     // under pressure and purgeable after 30 days, so any member could have the relay forget the roster frames. Refused, deterministically.
     const isLine = h.line === true;
     const control = isControlGroup(g);
-    if (control && isLine) return void this.send(ws, { op: "refused", ...idf, reason: "control-group" });
+    if (isLine && h.files === true) return void this.send(ws, { op: "refused", ...idf, reason: "bad-header" });
+    const cls = isLine ? 1 : h.files === true ? 2 : 0; // kept as groups.has_line and frames.line
+    if (control && cls) return void this.send(ws, { op: "refused", ...idf, reason: "control-group" });
 
     // Per-sender numbering: each (device, session) must strictly increase. A repeat is a retry or a replay.
     const sender = this.q(`SELECT last_n FROM senders WHERE dev=? AND session=?`, a.dev, session)[0];
@@ -607,16 +610,16 @@ export class MeshRelayRoom {
     const now = this.now();
     let grp = this.q(`SELECT next_seq, bytes, has_line FROM groups WHERE g=?`, g)[0];
     // WHY (review 2, N5): for any other group the FIRST hold decides the class for good; a later hold that disagrees is refused, not applied.
-    if (grp && !control && (Number(grp.has_line) === 1) !== isLine) return void this.send(ws, { op: "refused", ...idf, reason: "group-class" });
+    if (grp && !control && Number(grp.has_line) !== cls) return void this.send(ws, { op: "refused", ...idf, reason: "group-class" });
     let newGroup = false;
     const insertGroup = () => {
       // The class is decided here, once (has_line is never updated afterwards).
-      this.q(`INSERT INTO groups(g,next_seq,bytes,last_line_at,last_touch,released_through,has_line) VALUES(?,?,?,?,?,?,?)`, g, 1, 0, now, now, 0, isLine ? 1 : 0);
+      this.q(`INSERT INTO groups(g,next_seq,bytes,last_line_at,last_touch,released_through,has_line) VALUES(?,?,?,?,?,?,?)`, g, 1, 0, now, now, 0, cls);
       this.metaSet("groups_n", this.metaNum("groups_n") + 1); // kept, not counted: groups are never deleted
     };
     if (!grp) {
       if (this.metaNum("groups_n") >= this.limits.maxGroups) return void this.send(ws, { op: "over-limit", ...idf, why: "groups" });
-      grp = { next_seq: 1, bytes: 0, has_line: isLine ? 1 : 0 };
+      grp = { next_seq: 1, bytes: 0, has_line: cls };
       if (this.mode === "open") newGroup = true; else insertGroup(); // public mode inserts only once the reservation is in hand
     }
     // WHY quotas (review 2, N6): groups that are neither line groups nor named control groups are never released, expired early or evicted, and are freed only
@@ -624,7 +627,7 @@ export class MeshRelayRoom {
     // and frame quota, such a group gets its own cap, and all such junk together may not take the reserve the roster group needs for a removal bundle. The roster
     // group has a per-writer quota too (a member cannot fill it either). Chat lines are exempt: they are released under pressure.
     let capLimit = this.cap();
-    if (!isLine) {
+    if (cls === 0) {
       const roster = control;
       if (!roster && Number(grp.bytes) + size > this.limits.otherGroupBytes) return void this.send(ws, { op: "over-limit", ...idf, why: "group", fill: this.fillOf(this.totalBytes()) });
       // (a writer's non-line frames only, from the index: its chat lines are not read)
@@ -638,6 +641,10 @@ export class MeshRelayRoom {
     }
     // One group alone may not exceed the set's ceiling (a chat over the ceiling is never held; the host says "Relay full").
     if (Number(grp.bytes) + size > this.cap()) return void this.send(ws, { op: "over-limit", ...idf, why: "group", fill: this.fillOf(this.totalBytes()) });
+    // Project files make no room for themselves: over their share, or a set with no room, is refused before anything is let go.
+    if (cls === 2 && (this.totalBytes() + size > capLimit || Number(this.q(`SELECT coalesce(sum(bytes),0) z FROM groups WHERE has_line=2`)[0]!.z) + size > this.limits.filesCap)) {
+      return void this.send(ws, { op: "over-limit", ...idf, why: "files", fill: this.fillOf(this.totalBytes()) });
+    }
     // WHY the RESERVATION is the LAST check before anything changes (second review M1/S4, third review S-A): the relay-wide byte total is the sum of what
     // sets have reserved, and a set reserves BEFORE it stores. The first PUBLIC_UNPAIRED_CAP_BYTES of every set need no reservation (a guaranteed floor);
     // above it, bytes are reserved in 1 MiB chunks, atomically against the ceiling (roster-group holds may go to 110% of it, so a removal still gets
@@ -662,9 +669,9 @@ export class MeshRelayRoom {
 
     const seq = Number(grp.next_seq);
     this.writeAllowed(true);
-    this.q(`INSERT INTO frames(g,seq,sz,b,w,t,line) VALUES(?,?,?,?,?,?,?)`, g, seq, size, payload, a.dev, now, isLine ? 1 : 0);
+    this.q(`INSERT INTO frames(g,seq,sz,b,w,t,line) VALUES(?,?,?,?,?,?,?)`, g, seq, size, payload, a.dev, now, cls);
     this.q(`UPDATE groups SET next_seq=?, bytes=bytes+?, last_touch=?, last_line_at=CASE WHEN ? THEN ? ELSE last_line_at END WHERE g=?`,
-      seq + 1, size, now, isLine ? 1 : 0, now, g);
+      seq + 1, size, now, cls ? 1 : 0, now, g);
     this.metaSet("total_bytes", this.totalBytes() + size);
     this.noteSender(a.dev, session, n, now, !sender);
     this.send(ws, { op: "stored", ...idf, g, seq, fill: this.fillOf(this.totalBytes()) });
@@ -683,11 +690,11 @@ export class MeshRelayRoom {
     }
   }
 
-  /** Release whole LINE groups (never a control group: roster frames must survive memory pressure, review finding 5), the chat whose last message is oldest
+  /** Release whole files and line groups (never a control group: roster frames must survive memory pressure, review finding 5): project files first, then the chat whose last message is oldest
    *  first (owner's decision), never the group being written. Every release is announced by the caller and kept as a mark on the group. */
   private makeRoom(need: number, protectG: string, capLimit: number): Array<{ g: string; through: number }> {
     const released: Array<{ g: string; through: number }> = [];
-    const victims = this.q(`SELECT g, next_seq FROM groups WHERE g<>? AND bytes>0 AND has_line=1 ORDER BY last_line_at ASC`, protectG);
+    const victims = this.q(`SELECT g, next_seq FROM groups WHERE g<>? AND bytes>0 AND has_line>0 ORDER BY has_line DESC, last_line_at ASC`, protectG);
     for (const v of victims) {
       if (this.totalBytes() + need <= capLimit) break;
       released.push({ g: String(v.g), through: Number(v.next_seq) - 1 });
@@ -736,6 +743,21 @@ export class MeshRelayRoom {
     // WHY told back: an acknowledgement lost with its connection is noticed by comparing, and sent again, at the next read.
     const had = Number(this.q(`SELECT through FROM recv WHERE g=? AND dev=?`, h.g, a.dev)[0]?.through ?? 0);
     this.send(ws, { op: "frames-end", ...idf, g: h.g, more, last, had });
+  }
+
+  /** WHY only the files class and only the sender's own frames (`w` is stamped from the proven connection): nothing another device wrote, and no chat or
+   *  device-list frame, can be taken back. The holes left in the numbering are harmless to a fetch. */
+  private drop(ws: WebSocket, a: Att, h: Record<string, unknown>): void {
+    const idf = this.idOf(h);
+    if (!isGroupName(h.g) || !isCount(h.before)) return this.send(ws, { op: "refused", ...idf, reason: "bad-header" });
+    const grp = this.q(`SELECT has_line FROM groups WHERE g=?`, h.g)[0];
+    if (grp && Number(grp.has_line) !== 2) return this.send(ws, { op: "refused", ...idf, reason: "group-class" });
+    const sz = this.q(`DELETE FROM frames WHERE g=? AND seq<? AND w=? RETURNING sz`, h.g, h.before, a.dev).reduce((n, r) => n + Number(r.sz), 0);
+    if (sz) {
+      this.q(`UPDATE groups SET bytes=MAX(0,bytes-?) WHERE g=?`, sz, h.g);
+      this.metaSet("total_bytes", Math.max(0, this.totalBytes() - sz));
+    }
+    this.send(ws, { op: "ok", ...idf });
   }
 
   // ---------------------------------------------------------------- received (acks)
@@ -1296,7 +1318,7 @@ export class MeshRelayRoom {
       return Math.min(this.metaNum("expiry_next", 0) || Infinity, at + GROUP_TTL_MS);
     }
     const control = this.q(`SELECT min(f.t) m FROM frames f JOIN groups gr ON gr.g=f.g WHERE gr.has_line=0`)[0]!.m;
-    const line = this.q(`SELECT min(last_line_at) m FROM groups WHERE bytes>0 AND has_line=1`)[0]!.m;
+    const line = this.q(`SELECT min(last_line_at) m FROM groups WHERE bytes>0 AND has_line>0`)[0]!.m;
     const next = Math.min(line === null ? Infinity : Number(line) + GROUP_TTL_MS + 1, control === null ? Infinity : Number(control) + CONTROL_FRAME_TTL_MS + 1);
     this.metaSet("expiry_next", next === Infinity ? 0 : next);
     return next;
@@ -1304,7 +1326,7 @@ export class MeshRelayRoom {
 
   /** Lets go of chat lines past their 30 days and of other frames past their 90. */
   private expire(now: number): void {
-    for (const o of this.q(`SELECT g FROM groups WHERE bytes>0 AND has_line=1 AND last_line_at<?`, now - GROUP_TTL_MS)) {
+    for (const o of this.q(`SELECT g FROM groups WHERE bytes>0 AND has_line>0 AND last_line_at<?`, now - GROUP_TTL_MS)) {
       const through = this.emptyGroup(String(o.g));
       this.broadcast({ op: "released", g: String(o.g), throughSeq: through });
     }
