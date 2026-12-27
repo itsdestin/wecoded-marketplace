@@ -344,7 +344,11 @@ export class MeshRelayRoom {
     if (use) this.spend(1);
     return true;
   }
-  private spend(units: number): void { this.metaSet("day_paid", Math.max(this.metaNum("day_paid"), this.now()) + units * (DAY_MS / this.limits.holdsPerDay)); }
+  /** WHY capped at one full allowance: reads and acknowledgements are charged after the fact, and without a ceiling what is owed could keep honest devices out long after the cause is gone. */
+  private spend(units: number): void {
+    const unit = DAY_MS / this.limits.holdsPerDay, now = this.now();
+    this.metaSet("day_paid", Math.min(Math.max(this.metaNum("day_paid"), now) + units * unit, now + this.limits.holdBurst * unit));
+  }
   /** Reading is charged too, a whole unit at a time, so ordinary use writes nothing for it. It may run into debt: the request has already happened. */
   private chargeReads(): void {
     const units = Math.floor(this.readRows / this.limits.rowsPerUnit);
@@ -1272,6 +1276,33 @@ export class MeshRelayRoom {
     //    device that stayed connected for 90 days looked idle and the whole set was erased under its open socket.
     if (this.authedSockets().length > 0) this.metaSet("last_connect", now);
     if (now - this.metaNum("last_connect", now) > this.idleLimit()) return void (await this.eraseAsync());
+    // WHY only once an hour or when something is due: they read every stored message, and any connection that never signs in wakes this alarm.
+    const sweeping = now - this.metaNum("expired_at", 0) >= 3_600_000 || now >= this.nextExpiry(now, false);
+    if (sweeping) { this.expire(now); this.metaSet("expired_at", now); }
+    // WHY here, after the expiries above freed their bytes: the trailing settle of the byte reservation (the final value is never left unsent).
+    if (this.mode === "open") { try { await this.locked(async () => { await this.reconcileReservation(true); await this.flushRegistry(); }); } catch (e) { meshLog(`settle-error:${e instanceof Error ? e.name : "unknown"}`, this.logTag()); } }
+    // Next wake: the next expiry, an unauthenticated deadline, or the 90-day idle check, whichever is sooner.
+    const next = Math.min(this.nextExpiry(now, sweeping), this.metaNum("last_connect", now) + this.idleLimit(), nextUnauth ?? Infinity,
+      this.mode === "open" && this.metaNum("reserve_due", 0) > now ? this.metaNum("reserve_due", 0) : Infinity);
+    await this.state.storage.setAlarm(this.now() + Math.max(nextUnauth !== null ? 1000 : 60_000, next - now));
+  }
+
+  /** When the next expiry is due. Read from the frames only when they have just been swept; otherwise the figure saved then, and no later than 30 days
+   *  after that sweep, so that what was stored since is looked at in time. */
+  private nextExpiry(now: number, swept: boolean): number {
+    if (!swept) {
+      const at = this.metaNum("expired_at", now);
+      return Math.min(this.metaNum("expiry_next", 0) || Infinity, at + GROUP_TTL_MS);
+    }
+    const control = this.q(`SELECT min(f.t) m FROM frames f JOIN groups gr ON gr.g=f.g WHERE gr.has_line=0`)[0]!.m;
+    const line = this.q(`SELECT min(last_line_at) m FROM groups WHERE bytes>0 AND has_line=1`)[0]!.m;
+    const next = Math.min(line === null ? Infinity : Number(line) + GROUP_TTL_MS + 1, control === null ? Infinity : Number(control) + CONTROL_FRAME_TTL_MS + 1);
+    this.metaSet("expiry_next", next === Infinity ? 0 : next);
+    return next;
+  }
+
+  /** Lets go of chat lines past their 30 days and of other frames past their 90. */
+  private expire(now: number): void {
     for (const o of this.q(`SELECT g FROM groups WHERE bytes>0 AND has_line=1 AND last_line_at<?`, now - GROUP_TTL_MS)) {
       const through = this.emptyGroup(String(o.g));
       this.broadcast({ op: "released", g: String(o.g), throughSeq: through });
@@ -1287,15 +1318,6 @@ export class MeshRelayRoom {
       this.metaSet("total_bytes", Math.max(0, this.totalBytes() - sz));
       this.broadcast({ op: "released", g: String(o.g), throughSeq: Number(o.s) });
     }
-    // WHY here, after the expiries above freed their bytes: the trailing settle of the byte reservation (the final value is never left unsent).
-    if (this.mode === "open") { try { await this.locked(async () => { await this.reconcileReservation(true); await this.flushRegistry(); }); } catch (e) { meshLog(`settle-error:${e instanceof Error ? e.name : "unknown"}`, this.logTag()); } }
-    const oldestControl = this.q(`SELECT min(f.t) m FROM frames f JOIN groups gr ON gr.g=f.g WHERE gr.has_line=0`)[0]!.m;
-    // Next wake: the oldest remaining group's expiry, an unauthenticated deadline, or the 90-day idle check, whichever is sooner.
-    const oldest = this.q(`SELECT min(last_line_at) m FROM groups WHERE bytes>0 AND has_line=1`)[0]!.m;
-    const idleAt = this.metaNum("last_connect", now) + this.idleLimit();
-    const next = Math.min(oldest === null ? Infinity : Number(oldest) + GROUP_TTL_MS, oldestControl === null ? Infinity : Number(oldestControl) + CONTROL_FRAME_TTL_MS + 1, idleAt, nextUnauth ?? Infinity,
-      this.mode === "open" && this.metaNum("reserve_due", 0) > now ? this.metaNum("reserve_due", 0) : Infinity);
-    await this.state.storage.setAlarm(this.now() + Math.max(nextUnauth !== null ? 1000 : 60_000, next - now));
   }
 
   /** The idle erase: everything goes. A set that was paired leaves an "erased" marker (below). `emptied` (every device removed) leaves a one-row

@@ -193,12 +193,37 @@ describe("reading is charged to the same allowance", () => {
     expect((await b!.call({ op: "received", g, through: N })).h.op).toBe("ok");
     expect((await usageOf(b!)).bytes).toBe(0);
   });
+  // clean-ups and acknowledgements are charged after the fact, so the total owed needs a ceiling of its own
+  it("a set never owes more than the full allowance: one refilled unit is enough again", async () => {
+    const { room, conns: [c], devices: [d] } = await makeSet(["a", "b"]);
+    const t = Date.now();
+    await clock(room, t);
+    await inRoom(room, (r: any) => { r.limits.holdBurst = 3; r.limits.holdsPerDay = 86_400; r.spend(1000); });
+    expect((await hold(c!, d!, 1)).why).toBe("rate");
+    await clock(room, t + 1001);
+    expect((await hold(c!, d!, 1)).op).toBe("stored");
+  });
   it("a device signing in with nothing left is not rung", async () => {
     const { room, devices: [, db], conns: [, b] } = await set();
     await b!.call({ op: "received", g, through: 1 });
     await inRoom(room, (r: any) => { r.spend(10); });
     const rows = await rowsRead(room, async () => { const again = await Conn.open(room); expect((await again.auth(db!)).h.r).toBe("ok"); });
     expect(rows).toBeLessThan(100);
+  });
+});
+
+describe("the clean-up's expiry checks", () => {
+  // the clean-up also runs for every connection that opens and never signs in
+  it("run at most once an hour, and still on the hour after", async () => {
+    const { room, devices: [d] } = await makeSet(["a", "b"]);
+    const t = Date.now();
+    await clock(room, t);
+    await fill(room, "other:x", d!.dev, 3000, 0);
+    const run = () => inRoom(room, (r: any) => r.alarm());
+    await run();
+    expect(await rowsRead(room, async () => { await run(); await run(); })).toBeLessThan(500);
+    await clock(room, t + 3_600_001);
+    expect(await rowsRead(room, run)).toBeGreaterThan(3000);
   });
 });
 
