@@ -1,5 +1,5 @@
 // Mesh relay registry (public mode): which rooms may reach a Durable Object, how much the relay holds, and the
-// purge sweep. All state is room ids (hashes of public keys) and numbers: no address, no name, no device id.
+// purge sweep. All state is room ids (hashes of public keys), numbers (one of them a bucket that thousands of networks share): no address, no name, no device id.
 //
 // WHY D1 (see migrations/0013_mesh_registry.sql, 0014_mesh_totals.sql): one consistent answer for the ceilings, already bound and billed.
 //
@@ -21,7 +21,7 @@
 //   A paired set keeps the full 1 GiB cap the app relies on: it is just charged to the budget above its floor.
 //   The old comment here claimed an overshoot of "300 MiB per writing set per 30 s"; that described a design that polled the total and is gone.
 import type { Env } from "../types";
-import { MEET_HEX, ROOM_HEX, DAY_MS, isHex } from "./protocol";
+import { BUCKET_SHARE, DAY_MS, MEET_HEX, POT_SHARE, ROOM_HEX, YOUNG_SET_MS, isHex, type Pot } from "./protocol";
 import { meshCount } from "./metrics";
 
 /** An unpaired set idle this long is erased (design "Limits with no account": unproven sets are purged after 7 idle days). */
@@ -86,7 +86,7 @@ export async function touchRegistered(env: Db, room: string, now: number): Promi
  *  impossible: someone with thousands of networks can still use the whole cap. Turnstile (a human check) or creation backed by a sign-in are the
  *  stronger options and are the owner's decision.
  *  An already-listed room is answered first ("exists") without touching any of this. */
-export async function registerRoom(env: Db & Pick<Env, "MESH_MAX_SETS" | "MESH_MAX_BYTES" | "MESH_MAX_CREATES_PER_HOUR">, room: string, now: number, net = "unknown"): Promise<"created" | "exists" | "full" | "busy"> {
+export async function registerRoom(env: Db & Pick<Env, "MESH_MAX_SETS" | "MESH_MAX_BYTES" | "MESH_MAX_CREATES_PER_HOUR">, room: string, now: number, net = "unknown", bucket = -1): Promise<"created" | "exists" | "full" | "busy"> {
   if (await roomRegistered(env, room)) return "exists";
   const c = ceilings(env);
   const since = now - 3_600_000;
@@ -95,13 +95,13 @@ export async function registerRoom(env: Db & Pick<Env, "MESH_MAX_SETS" | "MESH_M
   const attempt = async () => {
     const [r] = await env.DB.batch([
       env.DB.prepare(
-        `INSERT OR IGNORE INTO mesh_rooms(room, created_at, last_seen, connected, paired, bytes)
-         SELECT ?1, ?2, ?2, 0, 0, 0 FROM mesh_totals
+        `INSERT OR IGNORE INTO mesh_rooms(room, created_at, last_seen, connected, paired, bytes, bucket)
+         SELECT ?1, ?2, ?2, 0, 0, 0, ?9 FROM mesh_totals
           WHERE id=1 AND sets < ?3
             AND (SELECT COUNT(*) FROM mesh_create_log WHERE at > ?4) < ?5
             AND (SELECT COUNT(*) FROM mesh_create_log WHERE at > ?4 AND net = ?6) < ?7
             AND ((SELECT COUNT(*) FROM mesh_create_log WHERE at > ?4) < ?8 OR (SELECT COUNT(*) FROM mesh_create_log WHERE at > ?4 AND net = ?6) = 0)`
-      ).bind(room, now, c.sets, since, c.perHour, net, per, general),
+      ).bind(room, now, c.sets, since, c.perHour, net, per, general, bucket),
       // changes() = rows the insert above wrote: the log row exists only when a set was really created
       env.DB.prepare("INSERT INTO mesh_create_log(net, at) SELECT ?1, ?2 WHERE changes() > 0").bind(net, now),
     ]);
@@ -144,8 +144,18 @@ export async function reconcileTotals(env: Db): Promise<{ repaired: boolean; dri
  *  old amount swapped for `want` stays at or under `limit` (a decrease always fits). One statement: the check and the write cannot be split by another
  *  set, the totals trigger moves the total with the row, and repeating it after a lost reply writes the same value, so a retry can neither double
  *  count nor leak (and it heals an earlier leak). "norow" = this room has no registry row; "full" = it does not fit. */
-export async function setReservation(env: Db, room: string, want: number, limit: number): Promise<"ok" | "full" | "norow" | "unavailable"> {
-  const r = await env.DB.prepare("UPDATE mesh_rooms SET bytes = ?1 WHERE room = ?2 AND (?1 <= bytes OR (SELECT bytes FROM mesh_totals WHERE id=1) - bytes + ?1 <= ?3)").bind(want, room, limit).run();
+export async function setReservation(env: Db, room: string, want: number, limit: number, pots?: { now: number }): Promise<"ok" | "full" | "norow" | "unavailable"> {
+  // With `pots` (every ordinary increase) `limit` is the whole budget: young sets fit in their part of it, the others in theirs, and the sets of
+  // one network bucket in a share of that. Without (bytes that already exist, and device-list frames) only the total is held to `limit`.
+  const young = (t: string) => `(${t}.paired = 0 OR ${t}.created_at > ?4)`;
+  const held = (also: string) => `(SELECT COALESCE(SUM(o.bytes),0) FROM mesh_rooms o WHERE o.bytes > 0 AND o.room <> mesh_rooms.room AND ${young("o")} = ${young("mesh_rooms")}${also})`;
+  const part = `?3 * (CASE WHEN ${young("mesh_rooms")} THEN ${POT_SHARE.young} ELSE ${1 - POT_SHARE.young} END)`;
+  // (no totals row is a fault to repair, below, on either path)
+  const fits = pots
+    ? `EXISTS(SELECT 1 FROM mesh_totals WHERE id=1) AND ${held("")} + ?1 <= ${part} AND (mesh_rooms.bucket < 0 OR ${held(" AND o.bucket = mesh_rooms.bucket")} + ?1 <= ${part} * ${BUCKET_SHARE})`
+    : `(SELECT bytes FROM mesh_totals WHERE id=1) - mesh_rooms.bytes + ?1 <= ?3 AND ?4 = 0`;
+  const r = await env.DB.prepare(`UPDATE mesh_rooms SET bytes = ?1 WHERE room = ?2 AND (?1 <= bytes OR (${fits}))`)
+    .bind(want, room, limit, pots ? pots.now - YOUNG_SET_MS : 0).run();
   if (r.meta.changes > 0) return "ok";
   if (!(await roomRegistered(env, room))) return "norow";
   // A missing totals row makes the check above fail for EVERY room: that is a registry fault, not "the relay is full". Repair it and report it as temporary.
@@ -153,14 +163,35 @@ export async function setReservation(env: Db, room: string, want: number, limit:
   return "full";
 }
 
-/** Takes `rows` of the day's ceiling on rows written, unless that would pass `limit`. One statement, so two sets cannot both take the last. */
-export async function takeWrites(env: Db, day: number, rows: number, limit: number): Promise<boolean> {
+/** Reserves `rows` of one part of the day's ceiling for one set, unless that would pass the part, or the share of the set's network bucket in it.
+ *  One transaction, so two sets cannot both take the last. */
+export async function takeWrites(env: Db, day: number, room: string, pot: Pot, rows: number, ceiling: number): Promise<boolean> {
+  const limit = Math.floor(ceiling * POT_SHARE[pot]), share = Math.floor(limit * BUCKET_SHARE);
   if (rows > limit) return false;
-  const r = await env.DB.prepare("INSERT INTO mesh_writes(day, rows) VALUES(?1, ?2) ON CONFLICT(day) DO UPDATE SET rows = rows + excluded.rows WHERE rows + excluded.rows <= ?3").bind(day, rows, limit).run();
-  return r.meta.changes > 0;
+  const bucket = (await env.DB.prepare("SELECT bucket FROM mesh_rooms WHERE room=?").bind(room).first<{ bucket: number }>())?.bucket ?? -1;
+  const add = "ON CONFLICT(day, k) DO UPDATE SET rows = rows + excluded.rows";
+  if (bucket < 0) return (await env.DB.prepare(`INSERT INTO mesh_writes(day, k, rows) VALUES(?1, ?4, ?2) ${add} WHERE rows + excluded.rows <= ?3`).bind(day, rows, limit, pot).run()).meta.changes > 0;
+  if (rows > share) return false;
+  const [mine] = await env.DB.batch([
+    env.DB.prepare(`INSERT INTO mesh_writes(day, k, rows) SELECT ?1, ?4, ?2 WHERE COALESCE((SELECT rows FROM mesh_writes WHERE day=?1 AND k=?6), 0) + ?2 <= ?3 ${add} WHERE rows + excluded.rows <= ?5`)
+      .bind(day, rows, limit, `${pot}:${bucket}`, share, pot),
+    env.DB.prepare(`INSERT INTO mesh_writes(day, k, rows) SELECT ?1, ?3, ?2 WHERE changes() > 0 ${add}`).bind(day, rows, pot),
+  ]);
+  return mine!.meta.changes > 0;
 }
-export async function writesOn(env: Db, day: number): Promise<number> {
-  return (await env.DB.prepare("SELECT rows FROM mesh_writes WHERE day=?").bind(day).first<{ rows: number }>())?.rows ?? 0;
+/** Every counter of the day that is at least half spent: a part of the ceiling, or one bucket's share of a part. */
+export async function writesPastHalf(env: Db, day: number, ceiling: number): Promise<Array<{ k: string; rows: number }>> {
+  const r = await env.DB.prepare("SELECT k, rows FROM mesh_writes WHERE day=?").bind(day).all<{ k: string; rows: number }>();
+  return r.results.filter((x) => x.rows >= ceiling * POT_SHARE[x.k.split(":")[0] as Pot] * (x.k.includes(":") ? BUCKET_SHARE : 1) * 0.5);
+}
+/** As `writesPastHalf`, for the storage budget. */
+export async function bytesPastHalf(env: Db, now: number, budget: number): Promise<boolean> {
+  const young = "(paired = 0 OR created_at > ?1)";
+  const part = `?2 * (CASE WHEN ${young} THEN ${POT_SHARE.young} ELSE ${1 - POT_SHARE.young} END)`;
+  return !!(await env.DB.prepare(
+    `SELECT 1 AS x FROM mesh_rooms WHERE bytes > 0 GROUP BY ${young}, bucket HAVING SUM(bytes) >= ${part} * (CASE WHEN bucket < 0 THEN 1 ELSE ${BUCKET_SHARE} END) * 0.5
+     UNION ALL SELECT 1 FROM mesh_rooms WHERE bytes > 0 GROUP BY ${young} HAVING SUM(bytes) >= ${part} * 0.5 LIMIT 1`
+  ).bind(now - YOUNG_SET_MS, budget).first());
 }
 
 /** A room whose OBJECT holds a roster is re-listed whatever the ceilings say (review M3): the object is the truth, and refusing it would lock a
@@ -187,7 +218,8 @@ export async function forgetRoom(env: Db, room: string): Promise<void> {
 
 // ---- erased paired sets (WHY only the hash: nothing else about the set is kept)
 export async function markErased(env: Db, room: string): Promise<void> {
-  await env.DB.prepare("INSERT OR IGNORE INTO mesh_erased(room) VALUES(?)").bind(room).run();
+  // one transaction: a marker is only looked at for a room that is no longer listed
+  await env.DB.batch([env.DB.prepare("INSERT OR IGNORE INTO mesh_erased(room) VALUES(?)").bind(room), env.DB.prepare("DELETE FROM mesh_rooms WHERE room=?").bind(room)]);
 }
 export async function wasErased(env: Db, room: string): Promise<boolean> {
   return !!(await env.DB.prepare("SELECT 1 AS x FROM mesh_erased WHERE room=?").bind(room).first());

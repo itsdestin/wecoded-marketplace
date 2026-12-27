@@ -1,19 +1,23 @@
-// What the public relay lets one set, and all sets together, write; and who may always get in.
-import { env, runInDurableObject } from "cloudflare:test";
+// What the public relay lets all sets together write and keep in a day, who is cut off first, and what always gets through.
+import { env, evictDurableObject, runInDurableObject } from "cloudflare:test";
 import { beforeEach, describe, expect, it } from "vitest";
 import { Conn, HOST, makeSet, newDevice, rosterRemove, rosterRename, sign, type Device } from "./mesh-helpers";
 import { relayMemberMessage } from "../src/mesh/auth";
 import { meshHourly } from "../src/mesh/hourly";
-import { takeWrites, writesOn } from "../src/mesh/registry";
-import { DAY_MS, ESTABLISHED_MS, MAX_UNAUTH_SOCKETS, SPARE_HOLDS_PER_DAY } from "../src/mesh/protocol";
+import { bytesPastHalf, markErased, registerRoom, setReservation, takeWrites, writesPastHalf } from "../src/mesh/registry";
+import { DAY_MS, MAX_UNAUTH_SOCKETS, SPARE_HOLDS_PER_REMOVAL, SPARE_ROWS_PER_SET, YOUNG_SET_MS } from "../src/mesh/protocol";
 
 const today = () => Math.floor(Date.now() / DAY_MS);
-const inRoom = <T>(room: string, fn: (r: any) => T | Promise<T>) => runInDurableObject(env.MESH_RELAY!.get(env.MESH_RELAY!.idFromName(room)), fn);
+const stubOf = (room: string) => env.MESH_RELAY!.get(env.MESH_RELAY!.idFromName(room));
+const inRoom = <T>(room: string, fn: (r: any) => T | Promise<T>): Promise<T> => runInDurableObject(stubOf(room) as any, fn as any) as Promise<T>;
+const written = async (k: string) => (await env.DB.prepare("SELECT rows FROM mesh_writes WHERE day=? AND k=?").bind(today(), k).first<{ rows: number }>())?.rows ?? 0;
+const listed = (room: string, bucket: number, createdAt = 0, paired = 1) => env.DB.prepare("INSERT INTO mesh_rooms(room, created_at, last_seen, connected, paired, bytes, bucket) VALUES(?, ?, 0, 1, ?, 0, ?)").bind(room, createdAt, paired, bucket).run();
 /** The room as the public relay sees it, with a ceiling of `ceiling` rows a day. */
-const publicRoom = (room: string, ceiling: number) => inRoom(room, (r) => {
+const publicRoom = (room: string, ceiling: number, old = false) => inRoom(room, (r) => {
   r.mode = "open";
   r.env = { ...r.env, MESH_MAX_WRITES_PER_DAY: String(ceiling), MESH_MAX_BYTES: String(1 << 30) };
   r.metaSet("day_paid", 0);
+  if (old) r.metaSet("born", Date.now() - YOUNG_SET_MS - 1000);
 });
 const holder = (c: Conn, d: Device) => {
   let n = 0;
@@ -28,53 +32,104 @@ async function untilRefused(hold: ReturnType<typeof holder>, max = 600): Promise
   throw new Error("never refused");
 }
 
-beforeEach(async () => { await env.DB.prepare("DELETE FROM mesh_writes").run(); });
+beforeEach(async () => { await env.DB.batch([env.DB.prepare("DELETE FROM mesh_writes"), env.DB.prepare("DELETE FROM mesh_rooms")]); });
 
-describe("the relay's day of writes", () => {
-  it("is taken in portions, never past the limit given", async () => {
-    expect(await takeWrites(env, 1, 600, 1000)).toBe(true);
-    expect(await takeWrites(env, 1, 600, 1000)).toBe(false);
-    expect(await takeWrites(env, 1, 400, 1000)).toBe(true);
-    expect(await takeWrites(env, 2, 2000, 1000)).toBe(false);
-    expect(await writesOn(env, 1)).toBe(1000);
+describe("the parts of the day", () => {
+  it("do not borrow from each other, and one network bucket takes a quarter of a part at most", async () => {
+    const take = (room: string, pot: "main" | "young" | "spare", rows: number) => takeWrites(env, today(), room, pot, rows, 1000);
+    for (const [room, bucket] of [["a", 1], ["b", 1], ["c", 2], ["d", 3], ["e", 4], ["f", 5]] as const) await listed(room, bucket);
+    expect(await take("a", "main", 175)).toBe(true);           // a quarter of the main part (700)
+    expect(await take("b", "main", 1)).toBe(false);            // the same bucket
+    for (const room of ["c", "d", "e"]) expect(await take(room, "main", 175)).toBe(true);
+    expect(await take("f", "main", 1)).toBe(false);            // the part is used up
+    expect(await take("b", "young", 50)).toBe(true);           // the other parts are untouched
+    expect(await take("f", "spare", 25)).toBe(true);
+    expect([await written("main"), await written("young"), await written("spare")]).toEqual([700, 50, 25]);
   });
-  it("a new set stops at half; a set people already use goes on to the ceiling, and can still remove a device", async () => {
+  it("storage: young sets have their own part, and one bucket a quarter of a part", async () => {
+    const now = Date.now();
+    await listed("y1", 1, now); await listed("y2", 1, now); await listed("y3", 2, now); await listed("o1", 1, 0);
+    const want = (room: string, n: number) => setReservation(env, room, n, 1000, { now });
+    expect(await want("y1", 50)).toBe("ok");                   // a quarter of the young part (200)
+    expect(await want("y2", 1)).toBe("full");
+    expect(await want("y3", 50)).toBe("ok");
+    expect(await want("o1", 200)).toBe("ok");                  // a quarter of the others' 800
+    expect(await want("o1", 201)).toBe("full");
+  });
+  it("a new set is stored as young however it got there, and its bucket is a small number", async () => {
+    expect(await registerRoom(env, "r".repeat(64), Date.now(), "hash", 4095)).toBe("created");
+    expect(await env.DB.prepare("SELECT bucket, paired FROM mesh_rooms").first()).toEqual({ bucket: 4095, paired: 0 });
+  });
+  it("a new set is cut off before a set people already use", async () => {
     const fresh = await makeSet(["a", "b"]);
-    await publicRoom(fresh.room, 4000);
+    await publicRoom(fresh.room, 3000);
     const stored = await untilRefused(holder(fresh.conns[0]!, fresh.devices[0]!));
-    expect(stored).toBeGreaterThan(50);
-    expect(await writesOn(env, today())).toBeLessThanOrEqual(2000);
+    expect(stored).toBeGreaterThan(40);
+    expect(await written("young")).toBeLessThanOrEqual(600);
+    expect(await written("spare")).toBeGreaterThanOrEqual(SPARE_ROWS_PER_SET); // and still got its small amount
 
-    const old = await makeSet(["a", "b", "c"]);
-    await publicRoom(old.room, 4000);
-    await inRoom(old.room, (r) => r.metaSet("born", Date.now() - ESTABLISHED_MS - 1000));
-    const more = await untilRefused(holder(old.conns[0]!, old.devices[0]!));
-    expect(more).toBeGreaterThan(50);
-    expect(await writesOn(env, today())).toBeGreaterThan(2000);
-    expect(await writesOn(env, today())).toBeLessThanOrEqual(4000);
-
-    // with nothing left: a removal, and the few device-list messages that carry it
-    expect((await rosterRename(old.conns[0]!)).h).toMatchObject({ op: "refused", reason: "roster-rate-limited" });
-    expect((await rosterRemove(old.conns[0]!, old.devices[2]!.dev)).h.op).toBe("ok");
-    const h = holder(old.conns[1]!, old.devices[1]!);
-    for (let i = 0; i < SPARE_HOLDS_PER_DAY; i++) expect((await h("roster", false)).op).toBe("stored");
-    expect(await h("roster", false)).toMatchObject({ op: "over-limit", why: "rate" });
+    const old = await makeSet(["a", "b"]);
+    await publicRoom(old.room, 3000, true);
+    expect(await untilRefused(holder(old.conns[0]!, old.devices[0]!))).toBeGreaterThan(stored);
+    expect(await written("main")).toBeGreaterThan(1000);
   }, 60_000);
-  it("raises its alarm at half", async () => {
-    const e = { ...env, MESH_RELAY_ENABLED: "1", MESH_RELAY_MODE: "open", MESH_MAX_WRITES_PER_DAY: "1000" } as any;
-    await takeWrites(env, today(), 499, 1000);
-    expect((await meshHourly(e, Date.now())).map((a) => a.key)).not.toContain("mesh-writes-half");
-    await takeWrites(env, today(), 1, 1000);
-    expect((await meshHourly(e, Date.now())).map((a) => a.key)).toContain("mesh-writes-half");
+  it("keeps counting when the room is evicted between messages", async () => {
+    const set = await makeSet(["a", "b"]);
+    await publicRoom(set.room, 1_000_000);
+    const hold = holder(set.conns[0]!, set.devices[0]!);
+    for (let i = 0; i < 40; i++) {
+      expect((await hold()).op).toBe("stored");
+      await evictDurableObject(stubOf(set.room) as any);
+      await inRoom(set.room, (r) => { r.mode = "open"; });
+    }
+    const s = await inRoom(set.room, (r) => r.dayState());
+    expect(s.drawn - s.left).toBeGreaterThan(200);
+  }, 60_000);
+});
+
+describe("removing a device with everything used up", () => {
+  it("goes through, and only the device that removed may carry it on", async () => {
+    const set = await makeSet(["a", "b", "c"]);
+    await publicRoom(set.room, 1000, true);
+    const [a, b] = [holder(set.conns[0]!, set.devices[0]!), holder(set.conns[1]!, set.devices[1]!)];
+    await untilRefused(a);                                                   // the relay's day
+    await inRoom(set.room, (r) => { r.limits.holdBurst = 1; r.spend(50); });  // and the set's own allowance
+    expect((await rosterRename(set.conns[0]!)).h).toMatchObject({ op: "refused", reason: "roster-rate-limited" });
+    expect(await a("roster", false)).toMatchObject({ op: "over-limit", why: "rate" });
+    expect((await rosterRemove(set.conns[0]!, set.devices[2]!.dev)).h.op).toBe("ok");
+    expect(await b("roster", false)).toMatchObject({ op: "over-limit", why: "rate" });
+    let n = 1000;
+    const carry = () => set.conns[0]!.call({ op: "hold", g: "roster", from: set.devices[0]!.dev, session: "cd".repeat(16), n: ++n }, new Uint8Array(10)).then((m) => m.h.op);
+    for (let i = 0; i < SPARE_HOLDS_PER_REMOVAL; i++) expect(await carry()).toBe("stored");
+    expect(await carry()).toBe("over-limit");
+  }, 60_000);
+});
+
+describe("the warnings", () => {
+  const open = (extra: object = {}) => ({ ...env, MESH_RELAY_ENABLED: "1", MESH_RELAY_MODE: "open", MESH_MAX_WRITES_PER_DAY: "1000", ...extra }) as any;
+  const keys = async (e: any) => (await meshHourly(e, Date.now())).map((a) => a.key);
+  it.each([["young", 100], ["main", 350], ["spare", 50]] as const)("half of the %s part", async (pot, half) => {
+    await listed("a", -1);
+    await takeWrites(env, today(), "a", pot, half - 1, 1000);
+    expect(await keys(open())).not.toContain("mesh-writes-half");
+    await takeWrites(env, today(), "a", pot, 1, 1000);
+    expect(await keys(open())).toContain("mesh-writes-half");
+  });
+  it("half of one bucket's share, long before any part is half used", async () => {
+    await listed("a", 9);
+    await takeWrites(env, today(), "a", "main", 90, 1000);
+    expect((await writesPastHalf(env, today(), 1000)).map((x) => x.k)).toEqual(["main:9"]);
+  });
+  it("half of a storage limit", async () => {
+    const now = Date.now();
+    await listed("a", 9, now);
+    expect(await bytesPastHalf(env, now, 1000)).toBe(false);
+    await setReservation(env, "a", 25, 1000, { now });
+    expect(await bytesPastHalf(env, now, 1000)).toBe(true);
   });
 });
 
 describe("what one set is charged", () => {
-  it("a set of one device has a much smaller allowance than a set of two", async () => {
-    const one = await makeSet(["a"]);
-    await inRoom(one.room, (r) => { r.mode = "open"; r.limits.soloBurst = 5; r.limits.soloPerDay = 5; r.metaSet("day_paid", 0); r.metaSet("day", `${today()} 100000 0 0`); });
-    expect(await untilRefused(holder(one.conns[0]!, one.devices[0]!))).toBeLessThanOrEqual(5);
-  });
   it("device-list history is charged to the set, and a rename with no allowance left is refused", async () => {
     const set = await makeSet(["a", "b"]);
     const stored = () => inRoom(set.room, (r) => r.metaNum("history_bytes") as number);
@@ -90,6 +145,12 @@ describe("what one set is charged", () => {
     const before = await owed();
     for (let i = 0; i < 60; i++) await set.conns[0]!.call({ op: "hold", g: "x", from: set.devices[1]!.dev, session: "ab".repeat(16), n: 1 }, new Uint8Array(1));
     expect(await owed()).toBeGreaterThan(before);
+  });
+  it("an erased set leaves the list and gets its marker in one step", async () => {
+    await listed("gone", 1);
+    await markErased(env, "gone");
+    expect(await env.DB.prepare("SELECT 1 FROM mesh_rooms WHERE room='gone'").first()).toBeNull();
+    expect(await env.DB.prepare("SELECT 1 AS x FROM mesh_erased WHERE room='gone'").first()).toEqual({ x: 1 });
   });
 });
 

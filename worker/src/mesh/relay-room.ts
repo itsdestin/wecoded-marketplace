@@ -28,8 +28,8 @@ import {
   FIRST_STATEMENT_SKEW_MS, MAX_KNOWN_KEYS, ROSTER_MAX_PER_SIGNER, ROSTER_MAX_PER_SIGNER_HOUR, ROSTER_MAX_SEEN,
   CONTROL_FRAME_TTL_MS, CONTROL_GROUPS, CONTROL_RESERVE_FRACTION, OTHER_GROUP_MAX_BYTES, OTHER_WRITER_MAX_BYTES, OTHER_WRITER_MAX_FRAMES,
   ROSTER_WRITER_MAX_BYTES, ROSTER_WRITER_MAX_FRAMES, isControlGroup,
-  BIG_SET_SHARE, DAY_DEBT_ROWS, DAY_PORTION_ROWS, DRAW_LUMP_ROWS, ESTABLISHED_MS, HEAVY_DAY_ROWS, HEAVY_SET_SHARE, HISTORY_ID_BYTES, MEET_OPEN_ROWS, MEMBER_PROOF_SKEW_MS,
-  NEW_SET_SHARE, READS_PER_ROW_WRITTEN, REGISTRY_CALL_ROWS, ROWS_PER_UNIT, SMALL_SET_BYTES, SOLO_BURST, SOLO_HOLDS_PER_DAY, SOLO_PORTION_ROWS, SPARE_HOLDS_PER_DAY,
+  HISTORY_ID_BYTES, MEET_OPEN_ROWS, MEMBER_PROOF_SKEW_MS, PORTION_MAX_ROWS, PORTION_MIN_ROWS, READS_PER_ROW_WRITTEN, REGISTRY_CALL_ROWS, ROWS_PER_UNIT,
+  SPARE_HOLDS_PER_REMOVAL, SPARE_ROWS_PER_SET, YOUNG_SET_MS, type Pot,
   SET_IDLE_ERASE_MS, SIG_HEX, UNAUTH_DEADLINE_MS, UNAUTH_MAX_MESSAGE_BYTES, UNAUTH_MIN_AGE_MS, isCount, isGroupName, isHex, packMessage, unpackMessage,
   type MeshFill, type MeshUsage,
 } from "./protocol";
@@ -73,7 +73,7 @@ export interface MeshLimits {
   setCap: number; prePairCap: number; maxGroups: number; maxFrame: number; outWindowBytes: number;
   // Per-writer / per-group quotas (review 2, N6). Instance fields so tests can exercise them without writing hundreds of MiB.
   otherGroupBytes: number; otherWriterBytes: number; otherWriterFrames: number; rosterWriterBytes: number; rosterWriterFrames: number;
-  holdBurst: number; holdsPerDay: number; soloBurst: number; soloPerDay: number; rowsPerUnit: number; filesCap: number;
+  holdBurst: number; holdsPerDay: number; rowsPerUnit: number; filesCap: number;
 }
 
 /** WHY the relay has NO mutual-removal policy (third review, finding 8): the app decides what two simultaneous removals mean (and may change its
@@ -97,6 +97,8 @@ function constantTimeEqual(a: string, b: string): boolean {
 
 /** The most groups a sign-in rings for (`ringUnread`); each costs the device two messages of its allowance. */
 const MAX_RINGS_AT_SIGN_IN = 200;
+/** The messages that store something new, and so need a portion of the day in hand. */
+const STORING = new Set(["hold", "holding", "roster-put", "meet-open"]);
 export class MeshRelayRoom {
   private sql: SqlStorage;
   // WHY (review S5): in public mode a log line must not carry any part of the room id (the platform keeps logs; a room id is a handle on a
@@ -106,7 +108,7 @@ export class MeshRelayRoom {
   // Not state: replaceable by tests, rebuilt from env on every construction.
   limits: MeshLimits = { setCap: SET_CAP_BYTES, prePairCap: PRE_PAIR_CAP_BYTES, maxGroups: MAX_GROUPS, maxFrame: MAX_FRAME_BYTES, outWindowBytes: OUT_WINDOW_BYTES,
     otherGroupBytes: OTHER_GROUP_MAX_BYTES, otherWriterBytes: OTHER_WRITER_MAX_BYTES, otherWriterFrames: OTHER_WRITER_MAX_FRAMES, rosterWriterBytes: ROSTER_WRITER_MAX_BYTES, rosterWriterFrames: ROSTER_WRITER_MAX_FRAMES,
-    holdBurst: SET_HOLD_BURST, holdsPerDay: SET_HOLDS_PER_DAY, soloBurst: SOLO_BURST, soloPerDay: SOLO_HOLDS_PER_DAY, rowsPerUnit: SET_ROWS_READ_PER_UNIT, filesCap: FILES_CAP_BYTES };
+    holdBurst: SET_HOLD_BURST, holdsPerDay: SET_HOLDS_PER_DAY, rowsPerUnit: SET_ROWS_READ_PER_UNIT, filesCap: FILES_CAP_BYTES };
   createLimiter: CreateLimiter | undefined;
   now: () => number = () => Date.now();
   // Read from env on construction; a test may replace it. Decides whether a missing/failed limiter refuses (anything but test-open).
@@ -119,7 +121,7 @@ export class MeshRelayRoom {
   private recent = new WeakMap<WebSocket, number[]>();
   // Rows read and not yet charged (see chargeReads).
   private readRows = 0;
-  // Rows written and refusals that no spent unit has covered yet (see settle), and what is not yet drawn from the relay's day (see drawDay).
+  // Rows written and refusals that no spent unit has covered yet (see settle), and what is not yet taken off the portion in hand (see record).
   private unpaid = 0;
   private dayWrites = 0;
   private dayReads = 0;
@@ -369,8 +371,7 @@ export class MeshRelayRoom {
    *  used is paid off. `use` spends one unit; without it the question costs nothing. */
   private writeAllowed(use: boolean): boolean {
     const now = this.now();
-    const { burst, perDay } = this.allowance();
-    if (Math.max(this.metaNum("day_paid"), now) - now > (burst - 1) * (DAY_MS / perDay)) return false;
+    if (Math.max(this.metaNum("day_paid"), now) - now > (this.limits.holdBurst - 1) * (DAY_MS / this.limits.holdsPerDay)) return false;
     if (use) this.spend(1);
     return true;
   }
@@ -381,12 +382,8 @@ export class MeshRelayRoom {
     this.unpaid -= units * ROWS_PER_UNIT;
   }
   private charge(units: number): void {
-    const { burst, perDay } = this.allowance();
-    const unit = DAY_MS / perDay, now = this.now();
-    this.metaSet("day_paid", Math.min(Math.max(this.metaNum("day_paid"), now) + units * unit, now + (burst + 8) * unit));
-  }
-  private allowance(): { burst: number; perDay: number } {
-    return this.mode === "open" && this.metaNum("paired") !== 1 ? { burst: this.limits.soloBurst, perDay: this.limits.soloPerDay } : { burst: this.limits.holdBurst, perDay: this.limits.holdsPerDay };
+    const unit = DAY_MS / this.limits.holdsPerDay, now = this.now();
+    this.metaSet("day_paid", Math.min(Math.max(this.metaNum("day_paid"), now) + units * unit, now + (this.limits.holdBurst + 8) * unit));
   }
   /** Charges what a message wrote beyond the units it already spent. */
   private settle(): void {
@@ -395,49 +392,50 @@ export class MeshRelayRoom {
     const units = Math.floor(this.unpaid / ROWS_PER_UNIT);
     if (units > 0) this.spend(units);
     this.unpaid = Math.max(0, this.unpaid);
+    this.record();
   }
 
-  // ---- the relay's day (public mode): one stored row, "day left drawn shut". `left` is what remains of the portions drawn. ----
-  private dayState(): { day: number; left: number; drawn: number; shut: number } {
+  // ---- the relay's day (public mode): one stored row, "day left drawn shut spared". `left` is what remains of the portions reserved. ----
+  private dayState(): { day: number; left: number; drawn: number; shut: number; spared: number } {
     const day = Math.floor(this.now() / DAY_MS);
-    const [d, left, drawn, shut] = (this.metaText("day") ?? "").split(" ").map(Number);
-    return d === day ? { day, left: left!, drawn: drawn!, shut: shut! } : { day, left: 0, drawn: 0, shut: 0 };
+    const [d, left, drawn, shut, spared] = (this.metaText("day") ?? "").split(" ").map(Number);
+    return d === day ? { day, left: left!, drawn: drawn!, shut: shut!, spared: spared! } : { day, left: 0, drawn: 0, shut: 0, spared: 0 };
   }
-  private dayOpen(): boolean {
-    if (this.mode !== "open") return true;
+  private saveDay(s: { day: number; left: number; drawn: number; shut: number; spared: number }): void { this.metaSet("day", `${s.day} ${s.left} ${s.drawn} ${s.shut} ${s.spared}`); }
+  /** May this set store something new: its own allowance and a portion of the relay's day in hand. */
+  private mayStore(): boolean { return this.writeAllowed(false) && (this.mode !== "open" || this.dayState().left > 0); }
+  /** Takes what was written off the portion in hand, at once and before this event ends: a room is evicted when idle and forgets. */
+  private record(): void {
+    if (this.mode !== "open" || (!this.dayWrites && this.dayReads < READS_PER_ROW_WRITTEN)) return;
     const s = this.dayState();
-    return !s.shut && s.left > -DAY_DEBT_ROWS;
-  }
-  /** May this set store something new: its own allowance and the relay's day. */
-  private mayStore(): boolean { return this.writeAllowed(false) && this.dayOpen(); }
-  /** Records what was written against the portion in hand and draws the next one. Inside the lock (public mode). */
-  private async drawDay(): Promise<void> {
-    if (this.mode !== "open" || !this.tablesReady) return;
-    const rows = this.dayWrites + Math.floor(this.dayReads / READS_PER_ROW_WRITTEN);
-    if (rows < DRAW_LUMP_ROWS || !this.metaText("room")) return;
+    s.left -= this.dayWrites + Math.floor(this.dayReads / READS_PER_ROW_WRITTEN) + 1; // (+1: this record itself)
     this.dayReads %= READS_PER_ROW_WRITTEN;
+    this.saveDay(s);
     this.dayWrites = 0;
-    const s = this.dayState();
-    s.left -= rows;
-    if (s.left < 0 && !s.shut) {
-      const paired = this.metaNum("paired") === 1;
-      const established = paired && this.now() - this.metaNum("born", this.now()) >= ESTABLISHED_MS;
-      const share = !established ? NEW_SET_SHARE : s.drawn >= HEAVY_DAY_ROWS ? HEAVY_SET_SHARE : 1;
-      const want = (paired ? DAY_PORTION_ROWS : SOLO_PORTION_ROWS) - s.left;
-      try {
-        if (await this.bounded(takeWrites(this.env, s.day, want, Math.floor(ceilings(this.env).writes * share)))) { s.left += want; s.drawn += want; }
-        else s.shut = 1;
-      } catch { /* the registry did not answer: the debt stays, the next lot asks again, and past DAY_DEBT_ROWS nothing new is stored */ }
-    }
-    this.metaSet("day", `${s.day} ${s.left} ${s.drawn} ${s.shut}`);
   }
-  /** The few device-list messages a set may still store with nothing left. */
-  private spareLeft(): boolean { const [d, n] = (this.metaText("spare") ?? "").split(" ").map(Number); return d !== Math.floor(this.now() / DAY_MS) || n! < SPARE_HOLDS_PER_DAY; }
-  private useSpare(): void {
-    const day = Math.floor(this.now() / DAY_MS);
-    const [d, n] = (this.metaText("spare") ?? "").split(" ").map(Number);
-    this.metaSet("spare", `${day} ${d === day ? n! + 1 : 1}`);
+  /** Reserves the next portion, BEFORE anything is stored on it. Inside the lock. When the set's part of the day is used up, it gets one small
+   *  amount from the spare part, so its messages keep moving; after that, nothing until tomorrow. */
+  private async reserve(): Promise<void> {
+    const room = this.tablesReady ? this.metaText("room") : null;
+    const s = room ? this.dayState() : null;
+    if (!room || !s || s.left > 0 || (s.shut && s.spared)) return;
+    const young = this.metaNum("paired") !== 1 || this.now() - this.metaNum("born", this.now()) < YOUNG_SET_MS;
+    const take = (pot: Pot, rows: number) => this.bounded(takeWrites(this.env, s.day, room, pot, rows, ceilings(this.env).writes));
+    try {
+      let got = 0;
+      const want = Math.min(PORTION_MAX_ROWS, Math.max(PORTION_MIN_ROWS, s.drawn)) - s.left;
+      if (!s.shut && (await take(young ? "young" : "main", want))) got = want;
+      else {
+        s.shut = 1;
+        if (!s.spared && (await take("spare", SPARE_ROWS_PER_SET - s.left))) got = SPARE_ROWS_PER_SET - s.left;
+        s.spared = 1;
+      }
+      s.left += got; s.drawn += got;
+      this.saveDay(s);
+    } catch { /* the registry did not answer: nothing is reserved, so nothing new is stored; the next message asks again */ }
   }
+  /** The device-list messages the device that removed another may still store with nothing left. */
+  private spareFor(dev: string): number { return this.metaNum(`spare:${dev}`); }
   /** Reading is charged too, a whole unit at a time, so ordinary use writes nothing for it. It may run into debt: the request has already happened. */
   private chargeReads(): void {
     const units = Math.floor(this.readRows / this.limits.rowsPerUnit);
@@ -468,6 +466,7 @@ export class MeshRelayRoom {
         if (m.op !== "auth") return this.close(ws, CLOSE_NOT_AUTHED, "authenticate first");
         return await this.handleAuth(ws, a, m.header);
       }
+      if (this.mode === "open" && STORING.has(m.op)) await this.locked(() => this.reserve());
       // WHY re-checked on every message: a device removed while connected must lose its voice at once,
       // even if the close we sent has not landed yet (threat model R-5: "within one round trip").
       const row = this.q(`SELECT removed FROM roster WHERE dev=?`, a.dev)[0];
@@ -501,7 +500,7 @@ export class MeshRelayRoom {
       // WHY nothing at all outside public mode (second-review M1): no storage read, no database call, so the earlier modes behave exactly as before
       // (and an object erased while this handler ran is not touched).
       if (this.mode === "open") {
-        try { await this.locked(async () => { await this.reconcileReservation(false); await this.flushRegistry(); await this.drawDay(); }); }
+        try { await this.locked(async () => { await this.reconcileReservation(false); await this.flushRegistry(); this.record(); }); }
         catch (e) { meshLog(`settle-error:${e instanceof Error ? e.name : "unknown"}`, this.logTag()); } // never an unhandled rejection (the object may have been erased meanwhile)
       }
     }
@@ -632,7 +631,7 @@ export class MeshRelayRoom {
   private setHolding(ws: WebSocket, a: Att, h: Record<string, unknown>): void {
     if (typeof h.on !== "boolean") return this.send(ws, { op: "refused", ...this.idOf(h), reason: "bad-header" });
     const changed = h.on !== this.holdingOn();
-    if (changed && !(this.dayOpen() && this.writeAllowed(true))) return this.send(ws, { op: "over-limit", ...this.idOf(h), why: "rate" });
+    if (changed && !(this.mayStore() && this.writeAllowed(true))) return this.send(ws, { op: "over-limit", ...this.idOf(h), why: "rate" });
     if (changed) this.metaSet("holding_off", h.on ? 0 : 1);
     this.send(ws, { op: "ok", ...this.idOf(h) });
     if (changed) this.broadcast({ op: "holding-changed", on: h.on, by: a.dev }, { exceptDev: a.dev });
@@ -674,7 +673,7 @@ export class MeshRelayRoom {
     const idf = this.idOf(h);
     // Asked first, spent only when the frame is stored: a repeat or a refusal uses none of the allowance.
     const spent = !this.mayStore();
-    if (spent && !(typeof h.g === "string" && isControlGroup(h.g) && this.spareLeft())) return void this.send(ws, { op: "over-limit", ...idf, why: "rate" });
+    if (spent && !(typeof h.g === "string" && isControlGroup(h.g) && this.spareFor(a.dev) > 0)) return void this.send(ws, { op: "over-limit", ...idf, why: "rate" });
     // WHY a named refusal, never a silent drop: the sender must learn this frame was NOT held so it keeps it and offers it again later.
     // WHY the device-list group is exempt (owner's decision, 2026-12): its frames are small, already have the relay's own long keep, and a removal of a lost or stolen device must reach a device
     // that was asleep even when the remover and the super-host are both gone. The switch stops chat lines and everything else; this one group is always held.
@@ -760,7 +759,7 @@ export class MeshRelayRoom {
     }
 
     const seq = Number(grp.next_seq);
-    if (spent) this.useSpare(); else this.writeAllowed(true);
+    if (spent) this.metaSet(`spare:${a.dev}`, this.spareFor(a.dev) - 1); else this.writeAllowed(true);
     this.q(`INSERT INTO frames(g,seq,sz,b,w,t,line) VALUES(?,?,?,?,?,?,?)`, g, seq, size, payload, a.dev, now, cls);
     this.q(`UPDATE groups SET next_seq=?, bytes=bytes+?, last_touch=?, last_line_at=CASE WHEN ? THEN ? ELSE last_line_at END WHERE g=?`,
       seq + 1, size, now, cls ? 1 : 0, now, g);
@@ -998,6 +997,8 @@ export class MeshRelayRoom {
     this.recordEntry(entry, signer, kind, target, seen);
     this.recordStatement({ kind, signer, target, targetKey: null, entry, seen, at: h.at, sig: h.sig });
     this.q(`UPDATE roster SET removed=1 WHERE dev=?`, target);
+    // WHY the remover's own: nobody else, least of all the removed device, can use up what carries the removal to the rest.
+    this.metaSet(`spare:${signer}`, SPARE_HOLDS_PER_REMOVAL);
     // Its acknowledgements must not count for or against dropping frames any more.
     this.q(`DELETE FROM recv WHERE dev=?`, target);
     this.q(`DELETE FROM senders WHERE dev=?`, target);
@@ -1311,11 +1312,11 @@ export class MeshRelayRoom {
     const room = this.metaText("room");
     if (!room) return "down";
     const c = ceilings(this.env).bytes;
-    const limit = exempt ? Math.floor(c * EXEMPT_CEILING_FACTOR) : want > SMALL_SET_BYTES ? Math.floor(c * BIG_SET_SHARE) : c;
+    const limit = exempt ? Math.floor(c * EXEMPT_CEILING_FACTOR) : c;
     this.wrote(REGISTRY_CALL_ROWS);
     if (want !== this.reservedNow()) this.metaSetIfChanged("reserve_dirty", 1);
     try {
-      const out = await this.bounded(setReservation(this.env, room, want, limit));
+      const out = await this.bounded(setReservation(this.env, room, want, limit, exempt ? undefined : { now: this.now() }));
       if (out === "full") { if (want === this.reservedNow()) this.metaSetIfChanged("reserve_dirty", 0); return "full"; }
       if (out === "unavailable") return "down";   // the registry's totals row was missing (just repaired): a temporary fault
       if (out === "norow") {
@@ -1406,7 +1407,7 @@ export class MeshRelayRoom {
     const sweeping = now - this.metaNum("expired_at", 0) >= 3_600_000 || now >= this.nextExpiry(now, false);
     if (sweeping) { this.expire(now); this.metaSet("expired_at", now); this.settle(); }
     // WHY here, after the expiries above freed their bytes: the trailing settle of the byte reservation (the final value is never left unsent).
-    if (this.mode === "open") { try { await this.locked(async () => { await this.reconcileReservation(true); await this.flushRegistry(); await this.drawDay(); }); } catch (e) { meshLog(`settle-error:${e instanceof Error ? e.name : "unknown"}`, this.logTag()); } }
+    if (this.mode === "open") { try { await this.locked(async () => { await this.reconcileReservation(true); await this.flushRegistry(); }); } catch (e) { meshLog(`settle-error:${e instanceof Error ? e.name : "unknown"}`, this.logTag()); } }
     // Next wake: the next expiry, an unauthenticated deadline, or the 90-day idle check, whichever is sooner.
     const next = Math.min(this.nextExpiry(now, sweeping), this.metaNum("last_connect", now) + this.idleLimit(), nextUnauth ?? Infinity,
       this.mode === "open" && this.metaNum("reserve_due", 0) > now ? this.metaNum("reserve_due", 0) : Infinity);

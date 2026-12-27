@@ -104,9 +104,6 @@ export const SET_HOLD_BURST = 200_000;
 export const SET_HOLDS_PER_DAY = 100_000;
 /** Rows the database may read for one set before they cost one unit. */
 export const SET_ROWS_READ_PER_UNIT = 10_000;
-/** A set of one device (public relay) has nobody to hand anything to, so its amount is small. */
-export const SOLO_BURST = 500;
-export const SOLO_HOLDS_PER_DAY = 500;
 /** One unit covers this many rows written; rows beyond it, database calls and refusals are charged in the same units. */
 export const ROWS_PER_UNIT = 20;
 /** A registry database call, counted as this many rows written. */
@@ -115,29 +112,24 @@ export const REGISTRY_CALL_ROWS = 5;
 export const MEET_OPEN_ROWS = 200;
 /** What one id of device-list history is charged against the set's ceiling, as bytes. */
 export const HISTORY_ID_BYTES = 200;
-/** Device-list messages a set may still store each day after its allowance or the relay's day is used up, so a removal reaches the other devices. */
-export const SPARE_HOLDS_PER_DAY = 32;
+/** Device-list messages the device that removed another may still store when nothing else is left, so the removal reaches the others. */
+export const SPARE_HOLDS_PER_REMOVAL = 16;
 
-// ---- The whole public relay's rows written per day (src/mesh/registry.ts `takeWrites`); a set draws them in portions.
-export const DAY_PORTION_ROWS = 1000;
-export const SOLO_PORTION_ROWS = 200;
-/** Rows a set counts before it records them against its portion. */
-export const DRAW_LUMP_ROWS = 50;
-/** Rows a set may be ahead of its portions (the registry not answering) before it stops storing. */
-export const DAY_DEBT_ROWS = 2000;
+// ---- The public relay's rows written per day, all sets together (src/mesh/registry.ts `takeWrites`). A set reserves a portion BEFORE it
+// writes; what it does not use is lost, never given back. ----
+/** A set's first portion; each further one is as large as all it has drawn that day, up to the most. */
+export const PORTION_MIN_ROWS = 100;
+export const PORTION_MAX_ROWS = 1000;
+/** The day's ceiling in three parts that cannot borrow from each other: `young` (sets in their first week, or of one device), `spare` (the small
+ *  amount every set can still get once its own part is used up, so messages keep moving) and `main` (everyone else). */
+export const POT_SHARE = { main: 0.7, young: 0.2, spare: 0.1 } as const;
+export type Pot = keyof typeof POT_SHARE;
+export const SPARE_ROWS_PER_SET = 100;
+/** The most any one network bucket (registry.ts) takes of any part, of the day's writes and of the storage budget, at any time. */
+export const BUCKET_SHARE = 0.25;
+export const YOUNG_SET_MS = 7 * 86_400_000;
 /** Reading is this many times cheaper than writing. */
 export const READS_PER_ROW_WRITTEN = 1000;
-/** A paired set this old is one people already use. */
-export const ESTABLISHED_MS = 3 * 86_400_000;
-/** A set that has drawn this much today is a heavy one. */
-export const HEAVY_DAY_ROWS = 50_000;
-/** How far into the day's ceiling each kind of set may draw: new or one-device sets stop first, heavy ones next, everyday use last. */
-export const NEW_SET_SHARE = 0.5;
-export const HEAVY_SET_SHARE = 0.75;
-/** A set's first bytes above the free floor may use the whole storage budget; a set holding more than this stops at BIG_SET_SHARE of it,
- *  so there is room left for people who have only begun. */
-export const SMALL_SET_BYTES = 16 * 1024 * 1024;
-export const BIG_SET_SHARE = 0.7;
 
 // ---- A member's proof in the connect request (header `Mesh-Member: <device>.<time ms>.<signature>`): it gets that device its own unsigned slots. ----
 export const MEMBER_PROOF_SKEW_MS = 15 * 60_000;

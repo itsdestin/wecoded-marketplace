@@ -137,7 +137,8 @@ MESH_RELAY_ENABLED = "0"
 # MESH_* limiters above and the D1 registry; do not set before the owner has done those), "test-open" (tests only). Never put
 # "test-open" in this production section (test/mesh-relay-gate.test.ts pins it). Optional overrides, normally unset:
 # MESH_MAX_SETS (default 10000), MESH_MAX_BYTES (default 100 GiB), MESH_MAX_CREATES_PER_HOUR (default 120),
-# MESH_MAX_WRITES_PER_DAY (rows written by all sets per day, default 5000000).
+# MESH_MAX_WRITES_PER_DAY (rows written by all sets per day, default 5000000). To hold back new sets at once, people already
+# using it unaffected: MESH_MAX_CREATES_PER_HOUR = "0".
 MESH_RELAY_MODE = "off"
 # WHY: owner authorized activation after enabling the edge rate-limit rule.
 # Signing remains a CI-provisioned secret, never a public [vars] placeholder.

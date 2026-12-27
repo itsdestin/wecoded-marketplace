@@ -40,7 +40,9 @@ export async function registerFromUpgrade(req: Request, env: Env, room: string):
     || !(await verifyEd25519(signKey, createMessage(new URL(req.url).host, room), sig))) return refuse(env, 404, "bad-proof");
 
   let r: "created" | "exists" | "full" | "busy";
-  try { r = await registerRoom(env, room, Date.now(), await networkHash(secret, networkPrefix(req.headers.get("CF-Connecting-IP")))); } catch { return refuse(env, 503, "unavailable"); }
+  const from = networkPrefix(req.headers.get("CF-Connecting-IP"));
+  // WHY so short (the first 12 bits of the keyed hash): it is kept as long as the set, and must not point back to anyone.
+  try { r = await registerRoom(env, room, Date.now(), await networkHash(secret, from), parseInt((await networkHash(secret, `bucket ${from}`)).slice(0, 3), 16)); } catch { return refuse(env, 503, "unavailable"); }
   // "full" = a real ceiling (sets or bytes): space has to be freed. "busy" = the creation limits (hourly cap, this network's share): try again later.
   if (r === "full") return refuse(env, 503, "ceiling");
   if (r === "busy") return refuse(env, 429, "busy");

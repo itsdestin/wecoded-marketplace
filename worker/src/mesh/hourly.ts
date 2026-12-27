@@ -2,7 +2,7 @@
 import type { Env } from "../types";
 import type { Alarm } from "../security/alarms";
 import { meshMode, meshRelayEnabled } from "./routes";
-import { ceilings, reconcileTotals, registryTotals, sweepRegistry, writesOn } from "./registry";
+import { ceilings, reconcileTotals, registryTotals, sweepRegistry, bytesPastHalf, writesPastHalf } from "./registry";
 import { DAY_MS } from "./protocol";
 import { meshCount } from "./metrics";
 
@@ -20,14 +20,15 @@ export async function meshHourly(env: Env, now: number): Promise<Alarm[]> {
     alarms.push({ key: "mesh-totals-drift", priority: "default", title: "The device-sync relay's counters needed repair",
       detail: `totals row ${fix.repaired ? "was missing and was rebuilt" : "present"}; drift sets ${fix.setsDrift}, bytes ${fix.bytesDrift}` });
   }
-  const written = await writesOn(env, Math.floor(now / DAY_MS));
-  if (written >= c.writes * 0.5) {
-    alarms.push({ key: "mesh-writes-half", priority: "high", title: "The device-sync relay has used half of today's writes",
-      detail: `${written} rows drawn today (ceiling ${c.writes})` });
+  // WHY every counter, not only the total: each part, and each network's share of a part, can cut people off on its own.
+  const written = await writesPastHalf(env, Math.floor(now / DAY_MS), c.writes);
+  if (written.length) {
+    alarms.push({ key: "mesh-writes-half", priority: "high", title: "Device sync has used half of one of today's write limits",
+      detail: `${written.map((w) => `${w.k.split(":")[0]}${w.k.includes(":") ? " (one network)" : ""} ${w.rows}`).join(", ")} (ceiling ${c.writes}). To hold back new sets: MESH_MAX_CREATES_PER_HOUR` });
   }
-  // M4: an early warning well before the budget is spent.
-  if (t.bytes >= c.bytes * 0.5) {
-    alarms.push({ key: "mesh-bytes-half", priority: "default", title: "The device-sync relay is at half its storage budget",
+  // M4: an early warning well before the budget, or any part of it, is spent.
+  if (t.bytes >= c.bytes * 0.5 || (await bytesPastHalf(env, now, c.bytes))) {
+    alarms.push({ key: "mesh-bytes-half", priority: "default", title: "The device-sync relay is at half of one of its storage limits",
       detail: `${t.bytes} bytes reserved (budget ${c.bytes})` });
   }
   // WHY at 90%: by 100% new users are already being turned away; this gives time to raise the ceiling. Vague title (the channel is public);
@@ -38,7 +39,7 @@ export async function meshHourly(env: Env, now: number): Promise<Alarm[]> {
   }
   // WHY a creation-RATE alarm (review M1d): a flood of new sets shows here hours before any ceiling is near. 80% of the hourly cap is already
   // five times the busiest honest hour we expect.
-  if (t.createdThisHour >= c.perHour * 0.8) {
+  if (t.createdThisHour >= c.perHour * 0.5) {
     alarms.push({ key: "mesh-create-rate", priority: "high", title: "Device-sync sets are being created unusually fast",
       detail: `${t.createdThisHour} sets created in the current hour (cap ${c.perHour})` });
   }
