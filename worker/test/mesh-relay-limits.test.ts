@@ -165,6 +165,11 @@ describe("honest requests do not read everything that is stored", () => {
     expect(await rowsRead(room, async () => expect((await hold(a!, d!, 1, "chat:new")).op).toBe("stored"))).toBeLessThan(50);
     expect(await rowsRead(room, async () => expect((await hold(a!, d!, 2, "other:y", {})).why).toBe("writer"))).toBeLessThan(500);
   });
+  it("taking back one's own files reads only those, whatever else the group holds", async () => {
+    const { room, conns: [a], devices: [, other] } = await makeSet(["a", "b"]);
+    await fill(room, "f:1", other!.dev, N, 2);
+    expect(await rowsRead(room, async () => expect((await a!.call({ op: "drop", g: "f:1", before: N + 1 })).h.op).toBe("ok"))).toBeLessThan(50);
+  });
   it("frames from other writers are still found among the asker's own", async () => {
     const { conns: [a, b], devices: [da, db] } = await makeSet(["a", "b"]);
     await hold(a!, da!, 1); await hold(b!, db!, 1); await hold(a!, da!, 2); await hold(b!, db!, 2); await hold(a!, da!, 3);

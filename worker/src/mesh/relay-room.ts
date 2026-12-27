@@ -752,7 +752,8 @@ export class MeshRelayRoom {
     if (!isGroupName(h.g) || !isCount(h.before)) return this.send(ws, { op: "refused", ...idf, reason: "bad-header" });
     const grp = this.q(`SELECT has_line FROM groups WHERE g=?`, h.g)[0];
     if (grp && Number(grp.has_line) !== 2) return this.send(ws, { op: "refused", ...idf, reason: "group-class" });
-    const sz = this.q(`DELETE FROM frames WHERE g=? AND seq<? AND w=? RETURNING sz`, h.g, h.before, a.dev).reduce((n, r) => n + Number(r.sz), 0);
+    // (writer first: the writer's index is used, so only the rows that go are read)
+    const sz = this.q(`DELETE FROM frames WHERE w=? AND line=2 AND g=? AND seq<? RETURNING sz`, a.dev, h.g, h.before).reduce((n, r) => n + Number(r.sz), 0);
     if (sz) {
       this.q(`UPDATE groups SET bytes=MAX(0,bytes-?) WHERE g=?`, sz, h.g);
       this.metaSet("total_bytes", Math.max(0, this.totalBytes() - sz));
