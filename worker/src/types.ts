@@ -18,6 +18,8 @@ export interface Env {
   // restricts a test relay to named sets.
   MESH_RELAY?: DurableObjectNamespace;
   MESH_RELAY_ENABLED?: string;
+  /** The only host the /mesh/ paths answer on; unset = any. */
+  MESH_HOST?: string;
   MESH_ALLOWED_ROOMS?: string;
   // Explicit relay mode: "off" | "allowlist" (default when unset) | "open" (NOT implemented: treated as off) | "test-open"
   // (tests only: any valid room, no limiter required). See src/mesh/routes.ts meshMode().

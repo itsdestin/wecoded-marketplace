@@ -132,6 +132,8 @@ CATALOG_ENABLED = "1"
 # the relay may only go live deliberately, after an independent review (test/mesh-relay-gate.test.ts pins
 # this value). With "0" every /mesh/relay/* path is a plain 404 and no Durable Object is created.
 MESH_RELAY_ENABLED = "0"
+# The only host the Mesh answers on; on any other (the *.workers.dev address too) every /mesh/ path is a 404.
+MESH_HOST = "api.youcoded.ai"
 # Second, independent switch (review 2026-11-14): "off" here too. Valid words: "off", "allowlist" (only rooms in
 # MESH_ALLOWED_ROOMS; an empty list admits NOTHING), "open" (the PUBLIC relay: needs the secret MESH_CHALLENGE_SECRET, the two
 # MESH_* limiters above and the D1 registry; do not set before the owner has done those), "test-open" (tests only). Never put

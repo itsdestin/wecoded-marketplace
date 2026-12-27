@@ -196,6 +196,10 @@ export default {
   // first; anything else (including a non-matching /parties/... path) falls
   // through to the normal router untouched, so no existing route is affected.
   async fetch(req: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
+    // WHY: a zone rate-limit rule only guards the custom domain, so the Mesh answers on that one host and nowhere else
+    // (not on *.workers.dev), before anything is read or counted. Unset (tests, a local server): any host.
+    const url = new URL(req.url);
+    if (env.MESH_HOST && url.pathname.startsWith("/mesh/") && url.hostname !== env.MESH_HOST) return new Response("404 Not Found", { status: 404 });
     if (new URL(req.url).pathname.startsWith("/parties/")) {
       // WHY: partyserver auto-exposes EVERY Durable Object binding under its kebab-case name, so the Mesh relay
       // binding is reachable as /parties/mesh-relay/<name> whatever MESH_RELAY_ENABLED says (review finding 1).
