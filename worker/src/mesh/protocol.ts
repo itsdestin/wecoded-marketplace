@@ -104,6 +104,43 @@ export const SET_HOLD_BURST = 200_000;
 export const SET_HOLDS_PER_DAY = 100_000;
 /** Rows the database may read for one set before they cost one unit. */
 export const SET_ROWS_READ_PER_UNIT = 10_000;
+/** A set of one device (public relay) has nobody to hand anything to, so its amount is small. */
+export const SOLO_BURST = 500;
+export const SOLO_HOLDS_PER_DAY = 500;
+/** One unit covers this many rows written; rows beyond it, database calls and refusals are charged in the same units. */
+export const ROWS_PER_UNIT = 20;
+/** A registry database call, counted as this many rows written. */
+export const REGISTRY_CALL_ROWS = 5;
+/** What opening a pairing meeting costs, as rows written (its own object's writes included). */
+export const MEET_OPEN_ROWS = 200;
+/** What one id of device-list history is charged against the set's ceiling, as bytes. */
+export const HISTORY_ID_BYTES = 200;
+/** Device-list messages a set may still store each day after its allowance or the relay's day is used up, so a removal reaches the other devices. */
+export const SPARE_HOLDS_PER_DAY = 32;
+
+// ---- The whole public relay's rows written per day (src/mesh/registry.ts `takeWrites`); a set draws them in portions.
+export const DAY_PORTION_ROWS = 1000;
+export const SOLO_PORTION_ROWS = 200;
+/** Rows a set counts before it records them against its portion. */
+export const DRAW_LUMP_ROWS = 50;
+/** Rows a set may be ahead of its portions (the registry not answering) before it stops storing. */
+export const DAY_DEBT_ROWS = 2000;
+/** Reading is this many times cheaper than writing. */
+export const READS_PER_ROW_WRITTEN = 1000;
+/** A paired set this old is one people already use. */
+export const ESTABLISHED_MS = 3 * 86_400_000;
+/** A set that has drawn this much today is a heavy one. */
+export const HEAVY_DAY_ROWS = 50_000;
+/** How far into the day's ceiling each kind of set may draw: new or one-device sets stop first, heavy ones next, everyday use last. */
+export const NEW_SET_SHARE = 0.5;
+export const HEAVY_SET_SHARE = 0.75;
+/** A set's first bytes above the free floor may use the whole storage budget; a set holding more than this stops at BIG_SET_SHARE of it,
+ *  so there is room left for people who have only begun. */
+export const SMALL_SET_BYTES = 16 * 1024 * 1024;
+export const BIG_SET_SHARE = 0.7;
+
+// ---- A member's proof in the connect request (header `Mesh-Member: <device>.<time ms>.<signature>`): it gets that device its own unsigned slots. ----
+export const MEMBER_PROOF_SKEW_MS = 15 * 60_000;
 
 // ---- Close codes. 4005 follows shared/fill-protocol.ts (old app refused, "update your app"). ----
 /** A signed-in socket with no ping and no message for this long is not "on". The app pings every 20 s, so this is three missed pings and slack.

@@ -16,6 +16,8 @@ const from = (ip: string) => ({ headers: { "CF-Connecting-IP": ip } });
 const hold = async (c: Conn, d: Device, n: number, group = g, extra: object = line, size = 1) =>
   (await c.call(holdHeader(d, group, n, undefined, extra) as any, bytesOf(size))).h;
 const clock = (room: string, at: number) => inRoom(room, (r) => { r.now = () => at; });
+/** Forget what setting the set up was charged (its device list is paid for like anything else). */
+const unused = (room: string) => inRoom(room, (r: any) => { r.metaSet("day_paid", 0); r.metaSet("history_bytes", 0); r.unpaid = 0; });
 
 /** Rows the room wrote while `fn` ran. */
 async function rowsWritten(room: string, fn: () => Promise<unknown>): Promise<number> {
@@ -45,6 +47,7 @@ describe("every stored message is charged what it takes on disk", () => {
   });
   it("the set's cap is reached by tiny messages", async () => {
     const { room, conns: [c], devices: [d] } = await makeSet(["a", "b"]);
+    await unused(room);
     await inRoom(room, (r) => { r.limits.setCap = 10 * (1 + FRAME_OVERHEAD_BYTES); });
     // (a tenth of the ceiling stays reserved for the device list; nothing here may be released to make room)
     for (let n = 1; n <= 9; n++) expect((await hold(c!, d!, n, `other:${n}`, {})).op).toBe("stored");
@@ -69,6 +72,7 @@ describe("one write allowance for the whole set", () => {
   it("is shared by its connections", async () => {
     const { room, conns: [a, b], devices: [da, db] } = await makeSet(["a", "b"]);
     await clock(room, Date.now());
+    await unused(room);
     await inRoom(room, (r) => { r.limits.holdBurst = 10; });
     for (let n = 1; n <= 6; n++) expect((await hold(a!, da!, n)).op).toBe("stored");
     for (let n = 1; n <= 4; n++) expect((await hold(b!, db!, n)).op).toBe("stored");
@@ -84,6 +88,7 @@ describe("one write allowance for the whole set", () => {
     const { room, conns: [c], devices: [d] } = await makeSet(["a", "b"]);
     const t = Date.now();
     await clock(room, t);
+    await unused(room);
     await inRoom(room, (r) => { r.limits.holdBurst = 5; r.limits.holdsPerDay = 86_400; });
     for (let n = 1; n <= 5; n++) expect((await hold(c!, d!, n)).op).toBe("stored");
     expect((await hold(c!, d!, 6)).why).toBe("rate");
@@ -96,6 +101,7 @@ describe("one write allowance for the whole set", () => {
   it("a repeat or a refused hold uses none of it", async () => {
     const { room, conns: [c], devices: [d] } = await makeSet(["a", "b"]);
     await clock(room, Date.now());
+    await unused(room);
     await inRoom(room, (r) => { r.limits.holdBurst = 2; });
     expect((await hold(c!, d!, 1)).op).toBe("stored");
     for (let i = 0; i < 5; i++) expect((await hold(c!, d!, 1)).op).toBe("duplicate");
@@ -112,6 +118,7 @@ describe("one write allowance for the whole set", () => {
   it("flipping the holding switch draws on it too", async () => {
     const { room, conns: [c] } = await makeSet(["a", "b"]);
     await clock(room, Date.now());
+    await unused(room);
     await inRoom(room, (r) => { r.limits.holdBurst = 2; });
     expect((await c!.call({ op: "holding", on: false })).h.op).toBe("ok");
     expect((await c!.call({ op: "holding", on: true })).h.op).toBe("ok");
@@ -185,6 +192,7 @@ describe("reading is charged to the same allowance", () => {
     const made = await makeSet(["a", "b"]);
     await clock(made.room, Date.now());
     await fill(made.room, g, made.devices[0]!.dev, N, 0);
+    await unused(made.room);
     await inRoom(made.room, (r) => { r.limits.holdBurst = 3; r.limits.rowsPerUnit = 1000; });
     return made;
   };
@@ -203,6 +211,7 @@ describe("reading is charged to the same allowance", () => {
     const { room, conns: [c], devices: [d] } = await makeSet(["a", "b"]);
     const t = Date.now();
     await clock(room, t);
+    await unused(room);
     await inRoom(room, (r: any) => { r.limits.holdBurst = 3; r.limits.holdsPerDay = 86_400; r.spend(1000); });
     expect((await hold(c!, d!, 1)).why).toBe("rate");
     await clock(room, t + 8001);
@@ -214,6 +223,7 @@ describe("reading is charged to the same allowance", () => {
     const { room, conns: [c], devices: [d] } = await makeSet(["a", "b"]);
     const t = Date.now();
     await clock(room, t);
+    await unused(room);
     await inRoom(room, (r: any) => { r.limits.holdBurst = 3; r.limits.holdsPerDay = 86_400; r.spend(2); r.spend(8); });
     await clock(room, t + 7001);
     expect((await hold(c!, d!, 1)).why).toBe("rate");

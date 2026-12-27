@@ -77,7 +77,7 @@ describe("N6: per-writer quotas, per-group caps and a reserve for the roster gro
   it("junk from several writers cannot take the roster's reserve (10% of the ceiling)", async () => {
     const { room, devices, conns } = await makeSet(["a", "b", "c"]);
     const [a, b, c] = conns as [Conn, Conn, Conn];
-    await inRoom(room, (r) => { r.limits = { ...r.limits, setCap: 2600 }; });
+    await inRoom(room, (r) => { (r as any).metaSet("history_bytes", 0); (r as any).metaSet("day_paid", 0); (r as any).unpaid = 0; r.limits = { ...r.limits, setCap: 2600 }; });
     expect((await hold(a, devices[0]!, "j1", 450)).h.op).toBe("stored");
     expect((await hold(b, devices[1]!, "j2", 450)).h.op).toBe("stored");
     expect((await hold(c, devices[2]!, "j3", 100)).h).toMatchObject({ op: "over-limit", why: "set" });

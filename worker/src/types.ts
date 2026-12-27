@@ -27,6 +27,8 @@ export interface Env {
   MESH_CHALLENGE_SECRET?: string;
   MESH_MAX_SETS?: string;
   MESH_MAX_BYTES?: string;
+  /** Rows written per day, the whole public relay ("0" stops new writes). */
+  MESH_MAX_WRITES_PER_DAY?: string;
   MESH_MAX_CREATES_PER_HOUR?: string;
   // The relay's own rate-limit bindings (not the analytics one): connections / meetings, and set creation.
   MESH_RATE_LIMITER?: RateLimit;

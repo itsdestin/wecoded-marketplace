@@ -103,7 +103,7 @@ describe("finding 5: control groups (roster) are never dropped by the 30-day rul
   it("when the set is full, line groups are released but the control group is not", async () => {
     const { room, devices, conns } = await makeSet(["a", "b"]);
     const a = conns[0]!;
-    await inRoom(room, (r) => { r.limits = { ...r.limits, setCap: charged(1000, 2) }; });
+    await inRoom(room, (r) => { (r as any).metaSet("history_bytes", 0); (r as any).metaSet("day_paid", 0); (r as any).unpaid = 0; r.limits = { ...r.limits, setCap: charged(1000, 2) }; });
     await a.call(holdHeader(devices[0]!, "roster", 1) as any, bytesOf(400));
     await a.call(holdHeader(devices[0]!, "chat:1", 2, undefined, { line: true }) as any, bytesOf(400));
     const r = await a.call(holdHeader(devices[0]!, "chat:2", 3, undefined, { line: true }) as any, bytesOf(300));

@@ -3,8 +3,7 @@
 //
 // WHY D1 (see migrations/0013_mesh_registry.sql, 0014_mesh_totals.sql): one consistent answer for the ceilings, already bound and billed.
 //
-// ---- THE MONEY ARITHMETIC (public mode), second review. PRICE IS UNCONFIRMED: assumed $0.20 per GiB-month of Durable Object SQLite storage (the
-//      design's own "100 GB is about $20 a month" uses it); confirm against the account's plan before switching on.
+// ---- THE MONEY ARITHMETIC (public mode), second review. Storage is $0.20 per GB-month of Durable Object SQLite (Cloudflare's price list, 2026-12-27).
 //   Defaults: 100,000 sets, a 100 GiB byte budget, a free floor of 1 MiB per set, 1 MiB reservation chunks.
 //   HOW BYTES ARE COUNTED: a set stores the first 1 MiB (PUBLIC_UNPAIRED_CAP_BYTES, the "floor") without asking anyone. Every byte above the floor
 //      must first be RESERVED from the relay-wide budget, in 1 MiB chunks, atomically (`reserveBytes`: the registry total is checked and raised in
@@ -17,7 +16,7 @@
 //      sets x floor   <= 100,000 x 1 MiB = 97.7 GiB.
 //   ROSTER-EXEMPT BYTES: a device-removal frame (roster group) may reserve past the budget, but only up to 110% of it (EXEMPT_CEILING_FACTOR), so a
 //      removal of a lost phone still gets through when the relay is full, and an attacker still cannot push the total further. Overshoot <= 10 GiB.
-//   WORST CASE TOTAL = 100 GiB + 10 GiB + 97.7 GiB = 207.7 GiB, about $41.5 a month at the unconfirmed $0.20. (Unpaired sets alone: at most 97.7 GiB,
+//   WORST CASE TOTAL = 100 GiB + 10 GiB + 97.7 GiB = 207.7 GiB, about $45 a month at $0.20 per GB. (Unpaired sets alone: at most 97.7 GiB,
 //      about $19.5, and they can never block a paired set: the budget is only spent above the floor.)
 //   A paired set keeps the full 1 GiB cap the app relies on: it is just charged to the budget above its floor.
 //   The old comment here claimed an overshoot of "300 MiB per writing set per 30 s"; that described a design that polled the total and is gone.
@@ -51,14 +50,17 @@ export const DEFAULT_MAX_BYTES = 100 * 1024 * 1024 * 1024;
 /** New sets per hour, whole relay. WHY 120: filling 100,000 sets then takes about 35 days (the alarm fires at 80% of this long before), while an
  *  honest launch day of 120 new sets an hour is far above any real adoption rate. */
 export const DEFAULT_MAX_CREATES_PER_HOUR = 120;
+/** Rows written per UTC day, all sets together. Cloudflare charges $1.00 per million rows written past 50 million a month (Durable Objects
+ *  SQLite and D1 alike), so a day at this ceiling costs at most about $5 and a month of them about $150. */
+export const DEFAULT_MAX_WRITES_PER_DAY = 5_000_000;
 
 type Db = Pick<Env, "DB">;
 function num(raw: string | undefined, fallback: number, zeroOk = false): number {
   const n = Number(raw);
   return Number.isFinite(n) && (n > 0 || (zeroOk && raw !== undefined && raw.trim() !== "" && n === 0)) ? n : fallback;
 }
-export function ceilings(env: Pick<Env, "MESH_MAX_SETS" | "MESH_MAX_BYTES" | "MESH_MAX_CREATES_PER_HOUR">): { sets: number; bytes: number; perHour: number } {
-  return { sets: num(env.MESH_MAX_SETS, DEFAULT_MAX_SETS), bytes: num(env.MESH_MAX_BYTES, DEFAULT_MAX_BYTES), perHour: num(env.MESH_MAX_CREATES_PER_HOUR, DEFAULT_MAX_CREATES_PER_HOUR, true) /* "0" = PAUSE: refuse every new set */ };
+export function ceilings(env: Pick<Env, "MESH_MAX_SETS" | "MESH_MAX_BYTES" | "MESH_MAX_CREATES_PER_HOUR" | "MESH_MAX_WRITES_PER_DAY">): { sets: number; bytes: number; perHour: number; writes: number } {
+  return { sets: num(env.MESH_MAX_SETS, DEFAULT_MAX_SETS), bytes: num(env.MESH_MAX_BYTES, DEFAULT_MAX_BYTES), writes: num(env.MESH_MAX_WRITES_PER_DAY, DEFAULT_MAX_WRITES_PER_DAY, true), perHour: num(env.MESH_MAX_CREATES_PER_HOUR, DEFAULT_MAX_CREATES_PER_HOUR, true) /* "0" = PAUSE: refuse every new set */ };
 }
 
 export async function roomRegistered(env: Db, room: string): Promise<boolean> {
@@ -95,20 +97,21 @@ export async function registerRoom(env: Db & Pick<Env, "MESH_MAX_SETS" | "MESH_M
       env.DB.prepare(
         `INSERT OR IGNORE INTO mesh_rooms(room, created_at, last_seen, connected, paired, bytes)
          SELECT ?1, ?2, ?2, 0, 0, 0 FROM mesh_totals
-          WHERE id=1 AND sets < ?3 AND bytes < ?4
-            AND (SELECT COUNT(*) FROM mesh_create_log WHERE at > ?5) < ?6
-            AND (SELECT COUNT(*) FROM mesh_create_log WHERE at > ?5 AND net = ?7) < ?8
-            AND ((SELECT COUNT(*) FROM mesh_create_log WHERE at > ?5) < ?9 OR (SELECT COUNT(*) FROM mesh_create_log WHERE at > ?5 AND net = ?7) = 0)`
-      ).bind(room, now, c.sets, c.bytes, since, c.perHour, net, per, general),
+          WHERE id=1 AND sets < ?3
+            AND (SELECT COUNT(*) FROM mesh_create_log WHERE at > ?4) < ?5
+            AND (SELECT COUNT(*) FROM mesh_create_log WHERE at > ?4 AND net = ?6) < ?7
+            AND ((SELECT COUNT(*) FROM mesh_create_log WHERE at > ?4) < ?8 OR (SELECT COUNT(*) FROM mesh_create_log WHERE at > ?4 AND net = ?6) = 0)`
+      ).bind(room, now, c.sets, since, c.perHour, net, per, general),
       // changes() = rows the insert above wrote: the log row exists only when a set was really created
       env.DB.prepare("INSERT INTO mesh_create_log(net, at) SELECT ?1, ?2 WHERE changes() > 0").bind(net, now),
     ]);
     return r!.meta.changes > 0;
   };
   const refusal = async (): Promise<"full" | "busy"> => {
-    // "full" = a real ceiling (sets or bytes): wait for space. "busy" = the creation limits (hourly cap, a network's share, a pause): try again later.
-    const t = await env.DB.prepare("SELECT sets, bytes FROM mesh_totals WHERE id=1").first<{ sets: number; bytes: number }>();
-    return t && t.sets < c.sets && t.bytes < c.bytes ? "busy" : "full";
+    // "full" = the ceiling on sets: wait for space. "busy" = the creation limits (hourly cap, a network's share, a pause): try again later.
+    // WHY not the byte budget: what other sets hold never keeps a new set out; its free first bytes need none of it.
+    const t = await env.DB.prepare("SELECT sets FROM mesh_totals WHERE id=1").first<{ sets: number }>();
+    return t && t.sets < c.sets ? "busy" : "full";
   };
   if (await attempt()) return "created";
   if (await roomRegistered(env, room)) return "exists";
@@ -148,6 +151,16 @@ export async function setReservation(env: Db, room: string, want: number, limit:
   // A missing totals row makes the check above fail for EVERY room: that is a registry fault, not "the relay is full". Repair it and report it as temporary.
   if (!(await env.DB.prepare("SELECT 1 AS x FROM mesh_totals WHERE id=1").first())) { await ensureTotals(env); return "unavailable"; }
   return "full";
+}
+
+/** Takes `rows` of the day's ceiling on rows written, unless that would pass `limit`. One statement, so two sets cannot both take the last. */
+export async function takeWrites(env: Db, day: number, rows: number, limit: number): Promise<boolean> {
+  if (rows > limit) return false;
+  const r = await env.DB.prepare("INSERT INTO mesh_writes(day, rows) VALUES(?1, ?2) ON CONFLICT(day) DO UPDATE SET rows = rows + excluded.rows WHERE rows + excluded.rows <= ?3").bind(day, rows, limit).run();
+  return r.meta.changes > 0;
+}
+export async function writesOn(env: Db, day: number): Promise<number> {
+  return (await env.DB.prepare("SELECT rows FROM mesh_writes WHERE day=?").bind(day).first<{ rows: number }>())?.rows ?? 0;
 }
 
 /** A room whose OBJECT holds a roster is re-listed whatever the ceilings say (review M3): the object is the truth, and refusing it would lock a
@@ -216,6 +229,7 @@ export async function sweepRegistry(env: Db & Pick<Env, "MESH_RELAY" | "APP_ANAL
   const started = Date.now();
   await env.DB.prepare("DELETE FROM mesh_meets WHERE expires_at<?").bind(now).run();
   await env.DB.prepare("DELETE FROM mesh_create_log WHERE at<?").bind(now - 3_600_000).run();
+  await env.DB.prepare("DELETE FROM mesh_writes WHERE day<?").bind(Math.floor(now / DAY_MS) - 30).run();
   const stale = await env.DB.prepare(
     `SELECT room FROM mesh_rooms
       WHERE retry_at<=?1 AND ((connected=0 AND created_at<?2 AND last_seen<?2) OR (paired=0 AND last_seen<?3) OR last_seen<?4)

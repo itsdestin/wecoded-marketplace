@@ -2,7 +2,8 @@
 import type { Env } from "../types";
 import type { Alarm } from "../security/alarms";
 import { meshMode, meshRelayEnabled } from "./routes";
-import { ceilings, reconcileTotals, registryTotals, sweepRegistry } from "./registry";
+import { ceilings, reconcileTotals, registryTotals, sweepRegistry, writesOn } from "./registry";
+import { DAY_MS } from "./protocol";
 import { meshCount } from "./metrics";
 
 export async function meshHourly(env: Env, now: number): Promise<Alarm[]> {
@@ -18,6 +19,11 @@ export async function meshHourly(env: Env, now: number): Promise<Alarm[]> {
   if (fix.repaired || fix.drifted) {
     alarms.push({ key: "mesh-totals-drift", priority: "default", title: "The device-sync relay's counters needed repair",
       detail: `totals row ${fix.repaired ? "was missing and was rebuilt" : "present"}; drift sets ${fix.setsDrift}, bytes ${fix.bytesDrift}` });
+  }
+  const written = await writesOn(env, Math.floor(now / DAY_MS));
+  if (written >= c.writes * 0.5) {
+    alarms.push({ key: "mesh-writes-half", priority: "high", title: "The device-sync relay has used half of today's writes",
+      detail: `${written} rows drawn today (ceiling ${c.writes})` });
   }
   // M4: an early warning well before the budget is spent.
   if (t.bytes >= c.bytes * 0.5) {

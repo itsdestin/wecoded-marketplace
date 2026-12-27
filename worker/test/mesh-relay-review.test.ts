@@ -288,7 +288,7 @@ describe("finding 9: outbound bytes per connection are bounded", () => {
 describe("finding 10: released groups are announced even when the write is then refused", () => {
   it("broadcasts released before the over-limit answer", async () => {
     const { room: r, devices, conns } = await makeSet(["a", "b"]);
-    await inRoom(r, (x) => { x.limits.prePairCap = 1000; x.limits.setCap = 1000; });
+    await inRoom(r, (x) => { x.limits.prePairCap = 1000; x.limits.setCap = 1000; (x as any).metaSet("history_bytes", 0); });
     await conns[0]!.call(holdHeader(devices[0]!, "x", 1, undefined, { line: true }) as any, bytesOf(300));
     await inRoom(r, (x: any) => x.metaSet("total_bytes", 5000)); // simulated accounting drift
     const res = await conns[0]!.call(holdHeader(devices[0]!, "y", 2) as any, bytesOf(200));

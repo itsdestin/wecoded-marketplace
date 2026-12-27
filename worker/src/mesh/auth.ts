@@ -148,3 +148,8 @@ export async function isEd25519Point(keyHex: string): Promise<boolean> {
   if (x2 === 0n) return !signBit; // x = 0 with the sign bit set is not a valid encoding
   return modPow(x2, (P - 1n) / 2n, P) === 1n; // Euler's criterion: a square exists
 }
+
+/** What a member signs in its connect request, before any challenge: it only earns that device its own unsigned slots. */
+export function relayMemberMessage(aud: string, roomHex: string, devHex: string, at: number): Uint8Array {
+  return new TextEncoder().encode(`youcoded-mesh/v1/relay-member\0${aud}\0${roomHex}\0${devHex}\0${at}`);
+}

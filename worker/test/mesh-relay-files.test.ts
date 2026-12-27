@@ -51,7 +51,7 @@ describe("project files at the relay", () => {
   });
   it("never let a chat go to make room, and go first when a chat needs room", async () => {
     const { room, conns: [a, b], devices: [da] } = await makeSet(["a", "b"]);
-    await inRoom(room, (r) => { r.limits.setCap = 3 * one; });
+    await inRoom(room, (r) => { (r as any).metaSet("history_bytes", 0); (r as any).metaSet("day_paid", 0); (r as any).unpaid = 0; r.limits.setCap = 3 * one; });
     await hold(a!, da!, 1, "chat:old", { line: true }); await hold(a!, da!, 2, "f:1"); await hold(a!, da!, 3, "chat:2", { line: true });
     expect((await hold(a!, da!, 4, "f:2")).why).toBe("files");
     expect((await hold(a!, da!, 5, "chat:3", { line: true })).op).toBe("stored");

@@ -109,7 +109,7 @@ describe("flood", () => {
     const { room, devices, conns } = await makeSet(["a", "b"]);
     const a = conns[0]!;
     // WHY a frozen room clock: nothing may refill while the 130 holds are processed.
-    await inRoom(room, (r) => { const t = Date.now(); r.now = () => t; r.limits.holdBurst = 100; });
+    await inRoom(room, (r) => { (r as any).metaSet("history_bytes", 0); (r as any).metaSet("day_paid", 0); (r as any).unpaid = 0; const t = Date.now(); r.now = () => t; r.limits.holdBurst = 100; });
     for (let i = 1; i <= 130; i++) a.send({ ...holdHeader(devices[0]!, "g", i), id: `h${i}` }, bytesOf(10));
     const results: string[] = [];
     for (let i = 1; i <= 130; i++) results.push((await a.waitFor((m) => m.h.id === `h${i}`, 10_000)).h.op);

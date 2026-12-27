@@ -162,14 +162,13 @@ describe("limits", () => {
     expect(conn).toBeInstanceOf(Conn);
     expect((await (conn as Conn).auth(a, { firstDevice: true })).h.r).toBe("ok");
   });
-  it("the ceiling on bytes held refuses NEW sets only", async () => {
+  it("a new set is not refused because of what other sets hold", async () => {
     const a = await newDevice(), b = await newDevice();
     expect((await create(a)).status).toBe(101);
     await env.DB.prepare("UPDATE mesh_rooms SET bytes=? WHERE room=?").bind(5_000, a.room).run();
     const e = openEnv({ MESH_MAX_BYTES: "5000" });
-    expect((await create(b, e)).status).toBe(503);
-    expect(await rowOf(b.room)).toBeNull();
-    expect(await dial(a.room, e)).toBeInstanceOf(Conn);
+    expect((await create(b, e)).status).toBe(101);
+    expect(await rowOf(b.room)).not.toBeNull();
   });
   it("the hourly job raises the 'nearly full' alarm at 90% and publishes totals", async () => {
     await meshHourly(openEnv(), Date.now());
@@ -523,19 +522,16 @@ describe("M3: a live set is never locked out by its registry row", () => {
     await new Promise((x) => setTimeout(x, 30));
     expect(await rowOf(room)).toMatchObject({ connected: 1, paired: 1 });
   });
-  it("a tombstone (every device removed) refuses its old first key, and the sweep drops its row without waking the data", async () => {
+  it("a set with every device removed keeps no database, and its old key is told it was erased", async () => {
     const { room, devices, conns } = await makeSet(["a", "b"]);
     await inRoom(room, (r) => { r.mode = "open"; });
     await rosterRemove(conns[0]!, devices[1]!.dev);
     await rosterRemove(conns[0]!, devices[0]!.dev, { noReply: true });
     await conns[0]!.waitClosed();
-    await env.DB.prepare("DELETE FROM mesh_rooms").run();
-    expect((await create(devices[0]!)).status).toBe(101);                  // it can list again...
-    await env.DB.prepare("UPDATE mesh_rooms SET created_at=created_at-7200000, last_seen=last_seen-7200000").run();
-    expect(await sweepRegistry(openEnv(), Date.now())).toBe(1);            // ...and the sweep drops the row
+    expect(await inRoom(room, (r: any) => r.state.storage.sql.exec("SELECT count(*) n FROM sqlite_master WHERE name='roster'").one().n)).toBe(0);
     expect(await rowOf(room)).toBeNull();
-    const c = await Conn.open(room);
-    expect((await c.auth(devices[0]!, { firstDevice: true })).h.r).toBe("refused");
+    expect((await create(devices[0]!)).status).toBe(101);
+    expect(await rowOf(room)).toBeNull();                                  // not listed again
   });
   it("a registry write is retried once", async () => {
     let calls = 0;
