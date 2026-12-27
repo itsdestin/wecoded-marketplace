@@ -7,6 +7,12 @@
 
 set -euo pipefail
 
+# The YouCoded phone app sets YOUCODED_ETC. A phone cannot run a downloaded program, and Google Play forbids trying.
+if [ -n "${YOUCODED_ETC:-}" ]; then
+  echo "Google Services can't be set up on a phone. Set it up in YouCoded on your computer."
+  exit 1
+fi
+
 if command -v gcloud >/dev/null 2>&1; then
   echo "Google helper tool already installed."
   exit 0

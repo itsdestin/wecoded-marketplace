@@ -4,6 +4,7 @@ import { requireAuth } from "../auth/middleware";
 import { badRequest, notFound, tooMany } from "../lib/errors";
 import { randomToken } from "../lib/crypto";
 import { checkRateLimit } from "../lib/rate-limit";
+import { allowAppEvent, clientIp } from "../app/routes";
 import { parseJsonBody } from "../lib/parse-json";
 import { requireAdminAccount } from "../auth/admin";
 import { requireAdminAuth } from "../auth/admin-middleware";
@@ -70,6 +71,49 @@ reportRoutes.post("/admin/item-reports/:id/resolve", requireAdminAuth, async (c)
     .prepare("UPDATE item_reports SET resolved_at = ?, resolution = ? WHERE id = ? AND resolved_at IS NULL")
     .bind(Math.floor(Date.now() / 1000), body.resolution, c.req.param("id"))
     .run();
+  if (res.meta.changes === 0) throw notFound("report not found");
+  return c.json({ ok: true });
+});
+
+// POST /reports/ai-reply — someone flagged a reply the assistant gave them. No sign-in: most people who chat have
+// no YouCoded account, and Google Play wants the report to work for everyone. Nothing that identifies the sender
+// is stored. The daily ceiling bounds what a script can write, since the per-address limit is per minute.
+export const AI_REPLY_MAX = 4000;
+export const AI_REPLY_REASON_MAX = 500;
+export const AI_REPLY_DAILY_MAX = 500;
+export const AI_REPLY_PER_ADDRESS_DAILY = 20;
+reportRoutes.post("/reports/ai-reply", async (c) => {
+  if (!(await allowAppEvent(c, "ai-reply"))) throw tooMany("too many reports");
+  // Without this one address could fill the shared daily ceiling and block everyone's reports.
+  if (!(await checkRateLimit(`ai-reply-day:${clientIp(c)}`, AI_REPLY_PER_ADDRESS_DAILY, 86400))) throw tooMany("too many reports");
+  if (Number(c.req.header("Content-Length") ?? 0) > 32_768) throw badRequest("report too long");
+  const body = await parseJsonBody<{ reply?: unknown; reason?: unknown }>(c);
+  if (typeof body.reply !== "string" || body.reply.trim() === "") throw badRequest("missing reply");
+  if (body.reply.length > AI_REPLY_MAX) throw badRequest("reply too long");
+  if (body.reason !== undefined && typeof body.reason !== "string") throw badRequest("reason must be text");
+  if (body.reason && body.reason.length > AI_REPLY_REASON_MAX) throw badRequest("reason too long");
+  const now = Math.floor(Date.now() / 1000);
+  const today = await c.env.DB.prepare("SELECT COUNT(*) AS n FROM ai_reply_reports WHERE created_at > ?")
+    .bind(now - 86400).first<{ n: number }>();
+  if ((today?.n ?? 0) >= AI_REPLY_DAILY_MAX) throw tooMany("too many reports");
+  await c.env.DB.prepare("INSERT INTO ai_reply_reports (id, reply, reason, created_at) VALUES (?, ?, ?, ?)")
+    .bind(randomToken(16), body.reply, body.reason?.trim() || null, now).run();
+  return c.json({ ok: true });
+});
+
+// GET /admin/ai-reply-reports — open reports, oldest first.
+reportRoutes.get("/admin/ai-reply-reports", requireAdminAuth, async (c) => {
+  await requireAdminAccount(c);
+  const { results } = await c.env.DB
+    .prepare("SELECT id, reply, reason, created_at FROM ai_reply_reports WHERE resolved_at IS NULL ORDER BY created_at ASC")
+    .all();
+  return c.json({ reports: results });
+});
+
+reportRoutes.post("/admin/ai-reply-reports/:id/resolve", requireAdminAuth, async (c) => {
+  await requireAdminAccount(c);
+  const res = await c.env.DB.prepare("UPDATE ai_reply_reports SET resolved_at = ? WHERE id = ? AND resolved_at IS NULL")
+    .bind(Math.floor(Date.now() / 1000), c.req.param("id")).run();
   if (res.meta.changes === 0) throw notFound("report not found");
   return c.json({ ok: true });
 });

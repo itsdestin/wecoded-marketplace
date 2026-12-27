@@ -5,6 +5,7 @@ import { SESSION_MAX_IDLE_SEC, SESSION_MAX_AGE_SEC } from "./auth/sessions";
 
 export const HANDLE_COOLDOWN_SEC = 30 * 24 * 3600; // spec §2: 30-day handle cooldown
 export const FRIEND_REQUEST_MAX_AGE_SEC = 90 * 24 * 3600; // spec §5 cron hygiene
+export const AI_REPLY_REPORT_MAX_AGE_SEC = 90 * 24 * 3600; // promised in the privacy policy
 export const SITE_ANALYTICS_RETENTION_SEC = 90 * 24 * 3600;
 
 export async function pruneExpired(db: D1Database, now: number): Promise<void> {
@@ -23,6 +24,7 @@ export async function pruneExpired(db: D1Database, now: number): Promise<void> {
     db.prepare("DELETE FROM handle_releases WHERE released_at < ?").bind(now - HANDLE_COOLDOWN_SEC),
     db.prepare("DELETE FROM device_codes WHERE expires_at < ?").bind(now),
     db.prepare("DELETE FROM friend_requests WHERE created_at < ?").bind(now - FRIEND_REQUEST_MAX_AGE_SEC),
+    db.prepare("DELETE FROM ai_reply_reports WHERE created_at < ?").bind(now - AI_REPLY_REPORT_MAX_AGE_SEC),
     // WHY aggregate and snapshot retention share this one cutoff; delayed cleanup never expands queries.
     db.prepare("DELETE FROM site_journeys WHERE expires_at <= ?").bind(now),
     db.prepare("DELETE FROM site_daily WHERE day < date(?, 'unixepoch', '-89 days')").bind(now),
