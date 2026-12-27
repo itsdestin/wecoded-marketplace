@@ -5,6 +5,12 @@
 
 set -euo pipefail
 
+# The YouCoded phone app sets YOUCODED_ETC. A phone cannot run a downloaded program, and Google Play forbids trying.
+if [ -n "${YOUCODED_ETC:-}" ]; then
+  echo "Google Services can't be set up on a phone. Set it up in YouCoded on your computer."
+  exit 1
+fi
+
 # Pinned without leading 'v'; prepended only when building the release URL.
 # `gws --version` prints the number without 'v', so comparison is direct.
 GWS_PINNED_VERSION="0.22.5"  # Update quarterly; last bumped 2026-04-16.

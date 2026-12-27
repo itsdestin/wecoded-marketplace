@@ -3,7 +3,7 @@ import { describe, it, expect } from "vitest";
 import { createTestAccount, issueTestSession } from "./helpers";
 import { pruneExpired } from "../src/maintenance";
 import { sendReportAlert } from "../src/security/alarms";
-import { AI_REPLY_DAILY_MAX } from "../src/reports/routes";
+import { AI_REPLY_DAILY_MAX, AI_REPLY_PER_ADDRESS_DAILY } from "../src/reports/routes";
 
 const URL_ = "https://test.local/reports/ai-reply";
 const post = (body: unknown, headers: Record<string, string> = {}) =>
@@ -34,6 +34,13 @@ describe("POST /reports/ai-reply", () => {
     const res = await post({ reply: "one more" }, { Origin: "https://appassets.androidplatform.net" });
     expect(res.status).toBe(429);
     expect(res.headers.get("Access-Control-Allow-Origin")).toBe("*");
+  });
+
+  it("limits one address a day, so it cannot use up everyone's reports", async () => {
+    const from = (ip: string) => post({ reply: "x" }, { "CF-Connecting-IP": ip });
+    for (let i = 0; i < AI_REPLY_PER_ADDRESS_DAILY; i++) expect((await from("203.0.113.50")).status).toBe(200);
+    expect((await from("203.0.113.50")).status).toBe(429);
+    expect((await from("203.0.113.51")).status).toBe(200);
   });
 
   it("lets both phone apps' pages post it", async () => {

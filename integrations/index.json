@@ -34,6 +34,11 @@
     },
     {
       "slug": "google-services",
+      "platforms": [
+        "darwin",
+        "linux",
+        "win32"
+      ],
       "displayName": "Google Services",
       "tagline": "Gmail, Drive, Docs, Sheets, Slides, Calendar — one connect.",
       "longDescription": "Connect your Google account once and Claude can read and send Gmail, manage Drive files, edit Docs/Sheets/Slides, and read/write Calendar events — all from chat. Setup walks you through a short OAuth flow, then verifies every service responds.",

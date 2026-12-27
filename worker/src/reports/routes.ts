@@ -4,7 +4,7 @@ import { requireAuth } from "../auth/middleware";
 import { badRequest, notFound, tooMany } from "../lib/errors";
 import { randomToken } from "../lib/crypto";
 import { checkRateLimit } from "../lib/rate-limit";
-import { allowAppEvent } from "../app/routes";
+import { allowAppEvent, clientIp } from "../app/routes";
 import { parseJsonBody } from "../lib/parse-json";
 import { requireAdminAccount } from "../auth/admin";
 import { requireAdminAuth } from "../auth/admin-middleware";
@@ -81,8 +81,11 @@ reportRoutes.post("/admin/item-reports/:id/resolve", requireAdminAuth, async (c)
 export const AI_REPLY_MAX = 4000;
 export const AI_REPLY_REASON_MAX = 500;
 export const AI_REPLY_DAILY_MAX = 500;
+export const AI_REPLY_PER_ADDRESS_DAILY = 20;
 reportRoutes.post("/reports/ai-reply", async (c) => {
   if (!(await allowAppEvent(c, "ai-reply"))) throw tooMany("too many reports");
+  // Without this one address could fill the shared daily ceiling and block everyone's reports.
+  if (!(await checkRateLimit(`ai-reply-day:${clientIp(c)}`, AI_REPLY_PER_ADDRESS_DAILY, 86400))) throw tooMany("too many reports");
   if (Number(c.req.header("Content-Length") ?? 0) > 32_768) throw badRequest("report too long");
   const body = await parseJsonBody<{ reply?: unknown; reason?: unknown }>(c);
   if (typeof body.reply !== "string" || body.reply.trim() === "") throw badRequest("missing reply");

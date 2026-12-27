@@ -2,13 +2,15 @@
 // lives here (it's account profile); handle DISCOVERY is Phase 2 social/.
 import type { D1Database, D1PreparedStatement } from "@cloudflare/workers-types";
 import { Hono } from "hono";
-import type { HonoEnv } from "../types";
+import type { Env, HonoEnv } from "../types";
 import { badRequest, conflict, notFound, tooMany } from "../lib/errors";
 import { checkRateLimit } from "../lib/rate-limit";
 // Route body parsing through the shared helper so malformed JSON becomes a 400
 // (not an app.onError 500). See lib/parse-json.ts (knowledge-debt #1).
 import { parseJsonBody } from "../lib/parse-json";
 import { requireAuth } from "./middleware";
+import { requireAdminAccount } from "./admin";
+import { requireAdminAuth } from "./admin-middleware";
 import { HANDLE_COOLDOWN_SEC } from "../maintenance";
 
 // spec §2: 3–30 chars of a-z 0-9 hyphen, starting alphanumeric.
@@ -170,13 +172,30 @@ accountRoutes.put("/auth/handle", requireAuth, async (c) => {
 // days for EVERYONE — including the departed user if they re-register. No
 // owner exemption is possible (the identity row is gone); spec §2 anti-sniping.
 accountRoutes.delete("/auth/account", requireAuth, async (c) => {
-  const userId = c.get("userId");
+  await deleteAccount(c.env, c.get("userId"));
+  return c.body(null, 204);
+});
+
+// The owner deletes an account for someone who asked by email because they no longer have the app
+// (youcoded.ai/delete-account.html promises it). Named by GitHub username, which is what the email gives.
+accountRoutes.delete("/admin/accounts/:login", requireAdminAuth, async (c) => {
+  await requireAdminAccount(c);
+  const { results } = await c.env.DB
+    .prepare("SELECT user_id FROM identities WHERE provider = 'github' AND LOWER(provider_login) = LOWER(?)")
+    .bind(c.req.param("login")).all<{ user_id: string }>();
+  // A renamed GitHub account can leave its old name on a second row: never guess which person is meant.
+  if (results.length !== 1) throw notFound(results.length ? "more than one account has that name" : "account not found");
+  await deleteAccount(c.env, results[0]!.user_id);
+  return c.body(null, 204);
+});
+
+async function deleteAccount(env: Env, userId: string): Promise<void> {
   const now = Math.floor(Date.now() / 1000);
   // WHY erase sync first (2026-11-05): the account's SyncGroupRoom lives outside D1, so the
   // cascade never reached it. Erasing it BEFORE the rows go means a failure here leaves the
   // account intact for a retry, never a deleted account with orphaned sync data. The room
   // only speeds sync up (devices reconcile through git), so losing it costs nothing.
-  const room = c.env.SYNC_HUB.get(c.env.SYNC_HUB.idFromName(userId));
+  const room = env.SYNC_HUB.get(env.SYNC_HUB.idFromName(userId));
   const erased = await room.fetch("https://synchub.internal/erase", { method: "POST" });
   if (erased.status !== 204) throw new Error(`sync room erase failed: ${erased.status}`);
   // WHY: the presence room is also outside D1. Without this, the deleted account's socket stays
@@ -184,7 +203,7 @@ accountRoutes.delete("/auth/account", requireAuth, async (c) => {
   // later close can't find anyone to tell). Best-effort like the friend-route pokes: a hiccup
   // here must not block the deletion the user asked for.
   try {
-    const presence = c.env.PRESENCE.get(c.env.PRESENCE.idFromName("global"));
+    const presence = env.PRESENCE.get(env.PRESENCE.idFromName("global"));
     await presence.fetch("https://presence.internal/evict", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
@@ -193,14 +212,13 @@ accountRoutes.delete("/auth/account", requireAuth, async (c) => {
   } catch {
     // Stale presence entries expire on their own; the deletion proceeds.
   }
-  await c.env.DB.batch([
-    c.env.DB.prepare(
+  await env.DB.batch([
+    env.DB.prepare(
       "INSERT OR REPLACE INTO handle_releases (handle, released_at) SELECT handle, ? FROM users WHERE id = ? AND handle IS NOT NULL"
     ).bind(now, userId),
-    c.env.DB.prepare("DELETE FROM users WHERE id = ?").bind(userId),
+    env.DB.prepare("DELETE FROM users WHERE id = ?").bind(userId),
   ]);
-  return c.body(null, 204);
-});
+}
 
 // Data export (spec §5): one JSON of every row referencing the account that
 // the OWNER is allowed to see. Deliberate exclusions:

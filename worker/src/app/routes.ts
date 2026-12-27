@@ -68,7 +68,7 @@ function parseBody(body: AppEventBody): ParsedBody {
   };
 }
 
-function clientIp(c: any): string {
+export function clientIp(c: any): string {
   return c.req.header("CF-Connecting-IP") || c.req.header("X-Forwarded-For") || "unknown";
 }
 
