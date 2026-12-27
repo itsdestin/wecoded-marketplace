@@ -392,11 +392,12 @@ export class MeshRelayRoom {
   private settle(): void {
     if (!this.tablesReady) return;
     const s = this.mode === "open" ? this.dayState() : null;
-    // WHY a refusal writes nothing: there is then nothing to reserve for it. What it read stays in memory and is charged with the next real write,
-    // and so do reads once nothing more can be had today (or a full portion is owed and the registry is silent).
+    // WHY a refusal writes nothing, and neither do reads once nothing more can be had today (or a full portion is owed and the registry is silent):
+    // there is then nothing to reserve. Not once they have read a whole unit: that is charged, so the allowance empties and the costly read stops.
     const refused = this.refusing;
     this.refusing = false;
-    if (!this.dayWrites && (refused || (s && s.left <= 0 && (this.dry === s.day || s.left <= -PORTION_MAX_ROWS)))) return;
+    const quiet = refused || (s !== null && s.left <= 0 && (this.dry === s.day || s.left <= -PORTION_MAX_ROWS));
+    if (quiet && !this.dayWrites && this.readRows < this.limits.rowsPerUnit) return;
     this.chargeReads();
     const units = Math.floor(this.unpaid / ROWS_PER_UNIT);
     if (units > 0) this.spend(units);

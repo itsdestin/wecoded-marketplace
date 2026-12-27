@@ -120,6 +120,16 @@ describe("removing a device with everything used up", () => {
 });
 
 describe("a refusal", () => {
+  it("is still charged for what it read, a whole unit at a time", async () => {
+    const set = await makeSet(["a", "b"]);
+    await publicRoom(set.room, 100_000, true);
+    await inRoom(set.room, (r) => { r.limits.rowsPerUnit = 20; });
+    const paid = () => inRoom(set.room, (r) => r.metaNum("day_paid") as number);
+    const hold = () => set.conns[0]!.call({ op: "hold", g: "x", from: set.devices[1]!.dev, session: "ab".repeat(16), n: 1 }, new Uint8Array(1));
+    const before = await paid();
+    for (let i = 0; i < 40; i++) expect((await hold()).h.op).toBe("refused");
+    expect(await paid()).toBeGreaterThan(before);
+  });
   it("writes nothing, of whatever kind, with a portion in hand or with nothing left", async () => {
     const set = await makeSet(["a", "b"]);
     await publicRoom(set.room, 100_000, true);
