@@ -146,13 +146,15 @@ export async function reconcileTotals(env: Db): Promise<{ repaired: boolean; dri
  *  count nor leak (and it heals an earlier leak). "norow" = this room has no registry row; "full" = it does not fit. */
 export async function setReservation(env: Db, room: string, want: number, limit: number, pots?: { now: number }): Promise<"ok" | "full" | "norow" | "unavailable"> {
   // With `pots` (every ordinary increase) `limit` is the whole budget: young sets fit in their part of it, the others in theirs, and the sets of
-  // one network bucket in a share of that. Without (bytes that already exist, and device-list frames) only the total is held to `limit`.
+  // one network bucket in a share of that; bytes stay when a young set grows old, so the total and a bucket's sets of both ages are held too. Without (bytes that already exist, and device-list frames) only the total is held to `limit`.
   const young = (t: string) => `(${t}.paired = 0 OR ${t}.created_at > ?4)`;
   const held = (also: string) => `(SELECT COALESCE(SUM(o.bytes),0) FROM mesh_rooms o WHERE o.bytes > 0 AND o.room <> mesh_rooms.room AND ${young("o")} = ${young("mesh_rooms")}${also})`;
   const part = `?3 * (CASE WHEN ${young("mesh_rooms")} THEN ${POT_SHARE.young} ELSE ${1 - POT_SHARE.young} END)`;
+  const bucketShare = `?3 * ${(1 - POT_SHARE.young) * BUCKET_SHARE}`;
+  const inBucket = `(SELECT COALESCE(SUM(o.bytes),0) FROM mesh_rooms o WHERE o.bytes > 0 AND o.room <> mesh_rooms.room AND o.bucket = mesh_rooms.bucket)`;
   // (no totals row is a fault to repair, below, on either path)
   const fits = pots
-    ? `EXISTS(SELECT 1 FROM mesh_totals WHERE id=1) AND ${held("")} + ?1 <= ${part} AND (mesh_rooms.bucket < 0 OR ${held(" AND o.bucket = mesh_rooms.bucket")} + ?1 <= ${part} * ${BUCKET_SHARE})`
+    ? `(SELECT bytes FROM mesh_totals WHERE id=1) - mesh_rooms.bytes + ?1 <= ?3 AND (mesh_rooms.bucket < 0 OR ${inBucket} + ?1 <= ${bucketShare}) AND ${held("")} + ?1 <= ${part} AND (mesh_rooms.bucket < 0 OR ${held(" AND o.bucket = mesh_rooms.bucket")} + ?1 <= ${part} * ${BUCKET_SHARE})`
     : `(SELECT bytes FROM mesh_totals WHERE id=1) - mesh_rooms.bytes + ?1 <= ?3 AND ?4 = 0`;
   const r = await env.DB.prepare(`UPDATE mesh_rooms SET bytes = ?1 WHERE room = ?2 AND (?1 <= bytes OR (${fits}))`)
     .bind(want, room, limit, pots ? pots.now - YOUNG_SET_MS : 0).run();
@@ -190,7 +192,8 @@ export async function bytesPastHalf(env: Db, now: number, budget: number): Promi
   const part = `?2 * (CASE WHEN ${young} THEN ${POT_SHARE.young} ELSE ${1 - POT_SHARE.young} END)`;
   return !!(await env.DB.prepare(
     `SELECT 1 AS x FROM mesh_rooms WHERE bytes > 0 GROUP BY ${young}, bucket HAVING SUM(bytes) >= ${part} * (CASE WHEN bucket < 0 THEN 1 ELSE ${BUCKET_SHARE} END) * 0.5
-     UNION ALL SELECT 1 FROM mesh_rooms WHERE bytes > 0 GROUP BY ${young} HAVING SUM(bytes) >= ${part} * 0.5 LIMIT 1`
+     UNION ALL SELECT 1 FROM mesh_rooms WHERE bytes > 0 GROUP BY ${young} HAVING SUM(bytes) >= ${part} * 0.5
+     UNION ALL SELECT 1 FROM mesh_rooms WHERE bytes > 0 AND bucket >= 0 GROUP BY bucket HAVING SUM(bytes) >= ?2 * ${(1 - POT_SHARE.young) * BUCKET_SHARE * 0.5} LIMIT 1`
   ).bind(now - YOUNG_SET_MS, budget).first());
 }
 

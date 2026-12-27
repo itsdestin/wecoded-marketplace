@@ -48,13 +48,27 @@ describe("the parts of the day", () => {
   });
   it("storage: young sets have their own part, and one bucket a quarter of a part", async () => {
     const now = Date.now();
-    await listed("y1", 1, now); await listed("y2", 1, now); await listed("y3", 2, now); await listed("o1", 1, 0);
+    await listed("y1", 1, now); await listed("y2", 1, now); await listed("y3", 2, now); await listed("o1", 3, 0);
     const want = (room: string, n: number) => setReservation(env, room, n, 1000, { now });
     expect(await want("y1", 50)).toBe("ok");                   // a quarter of the young part (200)
     expect(await want("y2", 1)).toBe("full");
     expect(await want("y3", 50)).toBe("ok");
     expect(await want("o1", 200)).toBe("ok");                  // a quarter of the others' 800
     expect(await want("o1", 201)).toBe("full");
+  });
+  it("storage: what was kept while young still counts when the set grows old", async () => {
+    const day = DAY_MS, start = Date.now();
+    const later = start + YOUNG_SET_MS + day;
+    await listed("y1", 1, start); await listed("y2", 1, later); await listed("o1", 2, 0); await listed("o2", 3, 0); await listed("o3", 4, 0); await listed("o4", 5, 0);
+    expect(await setReservation(env, "y1", 50, 1000, { now: start })).toBe("ok");
+    expect(await setReservation(env, "y2", 50, 1000, { now: later })).toBe("ok");
+    await env.DB.prepare("UPDATE mesh_rooms SET created_at = 0 WHERE room = 'y2'").run(); // both old: one bucket, 100
+    await listed("y3", 1, later);
+    expect(await setReservation(env, "y3", 101, 1000, { now: later })).toBe("full");      // over its quarter of the main part (200)
+    for (const room of ["o1", "o2", "o3", "o4"]) expect(await setReservation(env, room, 200, 1000, { now: later })).toBe(room === "o4" ? "full" : "ok");
+    expect(await setReservation(env, "o4", 101, 1000, { now: later })).toBe("full");      // over the main part (800)
+    await env.DB.prepare("UPDATE mesh_rooms SET bytes = 300 WHERE room = 'o4'").run();    // the whole budget is used
+    expect(await setReservation(env, "y3", 1, 1000, { now: later })).toBe("full");
   });
   it("a new set is stored as young however it got there, and its bucket is a small number", async () => {
     expect(await registerRoom(env, "r".repeat(64), Date.now(), "hash", 4095)).toBe("created");
