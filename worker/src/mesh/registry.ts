@@ -10,7 +10,9 @@
 //      must first be RESERVED from the relay-wide budget, in 1 MiB chunks, atomically (`reserveBytes`: the registry total is checked and raised in
 //      one statement). A set reserves BEFORE it stores and gives back only AFTER bytes are freed (whole chunks at once, anything left by a trailing
 //      alarm 10 minutes later), so the registry total is never behind the truth, even when a set uploads and then goes silent.
-//   THEREFORE (a hard bound, not an estimate):  stored bytes <= reserved bytes + sets x floor.
+//      "Bytes" are what messages are CHARGED (their size plus FRAME_OVERHEAD_BYTES), which the disk used can pass by up to 1.7 times for
+//      messages of 1.5 to 3 KiB.
+//   THEREFORE (a hard bound, not an estimate):  charged bytes <= reserved bytes + sets x floor.
 //      reserved bytes <= 100 GiB budget, plus the roster-exempt overshoot below.
 //      sets x floor   <= 100,000 x 1 MiB = 97.7 GiB.
 //   ROSTER-EXEMPT BYTES: a device-removal frame (roster group) may reserve past the budget, but only up to 110% of it (EXEMPT_CEILING_FACTOR), so a
@@ -193,12 +195,10 @@ export async function registryTotals(env: Db, now = Date.now()): Promise<{ sets:
   return { sets: r?.sets ?? 0, bytes: r?.bytes ?? 0, createdThisHour: c?.n ?? 0 };
 }
 
-/** Rows the sweep asks about per run. WHY 12 by default: an unknown plan may allow only 50 subrequests per scheduled run, and each row costs a Durable Object
- *  call plus one or two database calls. On the paid plan (1,000 per run) set MESH_SWEEP_BATCH to about 200 (see the switch-on checklist in wrangler.toml). */
-export const DEFAULT_SWEEP_BATCH = 12;
-export function sweepBatch(env: { MESH_SWEEP_BATCH?: string }): number {
-  const n = Number(env.MESH_SWEEP_BATCH);
-  return Number.isInteger(n) && n > 0 && n <= 1000 ? n : DEFAULT_SWEEP_BATCH;
+/** Rows the sweep asks about per hourly run: never fewer than may be created in an hour, or dead rows pile up. Each costs an object call and one
+ *  or two database calls, so this needs the paid plan (1,000 subrequests a run; the free plan's 50 would cut a run short). */
+export function sweepBatch(env: { MESH_MAX_CREATES_PER_HOUR?: string }): number {
+  return Math.max(DEFAULT_MAX_CREATES_PER_HOUR, ceilings(env).perHour);
 }
 
 /** The hourly sweep (called from the hourly cron). Returns how many rooms it erased/dropped.
@@ -209,10 +209,9 @@ export function sweepBatch(env: { MESH_SWEEP_BATCH?: string }): number {
  *  The OBJECT decides. "gone" (nothing to keep, or erased now) removes the row; "alive" means the object repairs its own row (connected, paired,
  *  bytes) and the row stays: a live set's row is NEVER deleted on the registry's say-so. There is no early purge under pressure (owner/review: it
  *  erased honest sets).
- *  Fairness: oldest first, at most `batch` (default 12, from MESH_SWEEP_BATCH) per run and a time budget (20 s), and a row whose object could not be reached backs off for
- *  three hours. SUBREQUEST LIMIT TO BE CONFIRMED: each asked row costs one Durable Object call plus one or two database calls; a scheduled run is
- *  allowed 1,000 subrequests on the paid plan and 50 on the free one, so 200 rows is within the paid limit only. */
-export async function sweepRegistry(env: Db & Pick<Env, "MESH_RELAY" | "APP_ANALYTICS"> & { MESH_SWEEP_BATCH?: string }, now: number, batch = sweepBatch(env), budgetMs = 20_000): Promise<number> {
+ *  Fairness: oldest first, at most `batch` (sweepBatch) per run and a time budget (20 s), and a row whose object could not be reached backs off
+ *  for three hours. */
+export async function sweepRegistry(env: Db & Pick<Env, "MESH_RELAY" | "APP_ANALYTICS" | "MESH_MAX_CREATES_PER_HOUR">, now: number, batch = sweepBatch(env), budgetMs = 20_000): Promise<number> {
   let n = 0;
   const started = Date.now();
   await env.DB.prepare("DELETE FROM mesh_meets WHERE expires_at<?").bind(now).run();

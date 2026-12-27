@@ -1,6 +1,6 @@
 import { env, runInDurableObject, runDurableObjectAlarm } from "cloudflare:test";
 import { describe, it, expect } from "vitest";
-import { Conn, bytesOf, holdHeader, makeSet, newDevice, sign, inRoom, stubFor, usageOf } from "./mesh-helpers";
+import { Conn, bytesOf, holdHeader, makeSet, newDevice, sign, inRoom, stubFor, usageOf, charged } from "./mesh-helpers";
 import { MeshRelayRoom } from "../src/mesh/relay-room";
 import { DAY_MS, packMessage } from "../src/mesh/protocol";
 import { relayAuthMessage } from "../src/mesh/auth";
@@ -77,8 +77,8 @@ describe("30-day rule: a chat's frames are let go 30 days after its last line", 
     expect((await b.frames("o"))[0]!.h).toMatchObject({ op: "gap", through: 1 });
     b.send({ op: "fetch-after", g: "chat:live", seq: 0, id: "l" });
     expect((await b.frames("l")).filter((m) => m.h.op === "frame")).toHaveLength(2);
-    // 400 held bytes
-    expect((await usageOf(a)).bytes).toBe(400);
+    // the 300 and 100 byte lines are still held
+    expect((await usageOf(a)).bytes).toBe(charged(400, 2));
     // and the next wake-up is scheduled
     const next = await (runInDurableObject as any)(stubFor(room), (_i: any, state: DurableObjectState) => state.storage.getAlarm());
     expect(next).not.toBeNull();

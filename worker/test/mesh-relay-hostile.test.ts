@@ -1,7 +1,8 @@
 /// <reference types="vite/client" />
+import { MAX_UNAUTH_PER_ADDRESS } from "../src/mesh/protocol";
 import { env, runInDurableObject } from "cloudflare:test";
 import { describe, it, expect, vi } from "vitest";
-import { Conn, bytesOf, holdHeader, makeSet, newDevice, inRoom, stubFor, rosterAdd, rosterRemove, usageOf } from "./mesh-helpers";
+import { Conn, bytesOf, holdHeader, makeSet, newDevice, inRoom, stubFor, rosterAdd, rosterRemove, usageOf, charged } from "./mesh-helpers";
 import { MAX_MESSAGE_BYTES, packMessage } from "../src/mesh/protocol";
 import type { MeshRelayRoom } from "../src/mesh/relay-room";
 
@@ -18,7 +19,7 @@ describe("replay and forgery", () => {
     expect((await a.call(holdHeader(devices[0]!, "g", 5) as any, body)).h.op).toBe("stored");
     expect((await a.call(holdHeader(devices[0]!, "g", 5) as any, body)).h).toMatchObject({ op: "duplicate", n: 5 });
     expect((await a.call(holdHeader(devices[0]!, "g", 4) as any, body)).h.op).toBe("duplicate"); // older number
-    expect((await usage(a)).bytes).toBe(300);
+    expect((await usage(a)).bytes).toBe(charged(300));
   });
 
   it("a replay from a second connection of the same device is also refused", async () => {
@@ -104,17 +105,17 @@ describe("flood", () => {
     // WHY a long wait: the client sees the close only after it has dispatched the replies already queued, which is slow on a busy machine.
     expect((await conns[0]!.waitClosed(20_000)).code).toBe(4008);
   }, 30_000);
-  it("answers holds beyond 100 in 10 seconds with over-limit `rate` and stores no more", async () => {
+  it("answers holds beyond the set's speed with over-limit `rate` and stores no more", async () => {
     const { room, devices, conns } = await makeSet(["a", "b"]);
     const a = conns[0]!;
     // WHY a frozen room clock: all 130 holds must land in ONE rate window however slowly they are processed.
-    await inRoom(room, (r) => { const t = Date.now(); r.now = () => t; });
+    await inRoom(room, (r) => { const t = Date.now(); r.now = () => t; r.limits.holdsPerWindow = 100; });
     for (let i = 1; i <= 130; i++) a.send({ ...holdHeader(devices[0]!, "g", i), id: `h${i}` }, bytesOf(10));
     const results: string[] = [];
     for (let i = 1; i <= 130; i++) results.push((await a.waitFor((m) => m.h.id === `h${i}`, 10_000)).h.op);
     expect(results.filter((r) => r === "stored")).toHaveLength(100);
     expect(results.filter((r) => r === "over-limit")).toHaveLength(30);
-    expect((await usage(a)).bytes).toBe(1000);
+    expect((await usage(a)).bytes).toBe(charged(1000, 100));
   }, 30_000);
   it("one flooding connection does not stop another device's use of the set", async () => {
     const { conns } = await makeSet(["a", "b"]);
@@ -127,10 +128,10 @@ describe("flood", () => {
     const t = Date.now();
     await inRoom(d.room, (r) => { r.now = () => t; });
     const idle: Conn[] = [];
-    // WHY 8 (review finding 5): unauthenticated sockets have their own small cap, separate from the members' 64.
-    for (let i = 0; i < 8; i++) idle.push(await Conn.open(d.room));
+    // WHY 2: these all arrive with no address, so they share one address's allowance of unsigned sockets.
+    for (let i = 0; i < MAX_UNAUTH_PER_ADDRESS; i++) idle.push(await Conn.open(d.room));
     await Conn.open(d.room).then(
-      () => { throw new Error("9th connection should be refused while 8 are fresh"); },
+      () => { throw new Error("one more should be refused while these are fresh"); },
       (e) => expect(String(e)).toMatch(/503/),
     );
     await inRoom(d.room, (r) => { r.now = () => t + 11_000; });

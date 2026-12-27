@@ -3,7 +3,7 @@
 import { env, createExecutionContext, waitOnExecutionContext, runDurableObjectAlarm } from "cloudflare:test";
 import { describe, expect, it, vi } from "vitest";
 import worker from "../src/index";
-import { Conn, bytesOf, holdHeader, inRoom, makeSet, newDevice, sign, stubFor, type Device } from "./mesh-helpers";
+import { Conn, bytesOf, holdHeader, inRoom, makeSet, newDevice, sign, stubFor, type Device, charged } from "./mesh-helpers";
 import { CLOSE_SET_ERASED, DAY_MS, SET_CAP_BYTES } from "../src/mesh/protocol";
 
 const bytes = async (c: Conn) => ((await c.call({ op: "presence" })), await inRoom(c.room, (r: any) => r.totalBytes()));
@@ -20,7 +20,7 @@ describe("delivery", () => {
     const [a, b, c] = conns as [Conn, Conn, Conn];
     await a.call(holdHeader(devices[0]!, "chat", 1, undefined, { line: true }) as any, bytesOf(500));
     await b.call({ op: "received", g: "chat", through: 1 });
-    expect(await bytes(a)).toBe(500);                     // c does not have it yet
+    expect(await bytes(a)).toBe(charged(500));                   // c does not have it yet
     await c.call({ op: "received", g: "chat", through: 1 });
     expect(await bytes(a)).toBe(0);
   });
@@ -31,7 +31,7 @@ describe("delivery", () => {
     await a.call(holdHeader(devices[0]!, "chat", 1, undefined, { line: true }) as any, bytesOf(100));
     await b.call(holdHeader(devices[1]!, "chat", 1, "b".repeat(32), { line: true }) as any, bytesOf(200));
     await a.call({ op: "received", g: "chat", through: 2 });
-    expect(await bytes(a)).toBe(100);                     // b's went; a's waits for b
+    expect(await bytes(a)).toBe(charged(100));                   // b's went; a's waits for b
     await b.call({ op: "received", g: "chat", through: 1 });
     expect(await bytes(a)).toBe(0);
   });

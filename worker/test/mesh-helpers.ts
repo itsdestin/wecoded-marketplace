@@ -2,7 +2,7 @@
 // speaks the same wire format (binary: u32 header length, JSON header, payload) and signs the
 // challenge with WebCrypto Ed25519, independently of the relay's own code except for id hashing.
 import { SELF, env, runInDurableObject } from "cloudflare:test";
-import { packMessage, unpackMessage } from "../src/mesh/protocol";
+import { FRAME_OVERHEAD_BYTES, packMessage, unpackMessage } from "../src/mesh/protocol";
 import { bytesToHex, deviceIdFor, hexToBytes, relayAuthMessage, roomIdFor, rosterStatementMessage, randomHex } from "../src/mesh/auth";
 import type { MeshRelayRoom } from "../src/mesh/relay-room";
 
@@ -157,6 +157,8 @@ export async function makeSet(names: string[]): Promise<{ room: string; devices:
 }
 
 let counter = 0;
+/** What the relay charges for `frames` stored messages holding `bytes` between them. */
+export const charged = (bytes: number, frames = 1): number => bytes + frames * FRAME_OVERHEAD_BYTES;
 /** A hold message header for device `d` with an explicit number. */
 export function holdHeader(d: Device, g: string, n: number, session = "a".repeat(32), extra: object = {}): object {
   return { op: "hold", g, from: d.dev, session, n, ...extra };

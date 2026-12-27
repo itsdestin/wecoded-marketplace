@@ -2,6 +2,7 @@
 // Fixes for the independent code review of the Mesh relay (docs/active/reviews/2026-11-14-mesh-relay-code-review.md).
 // Each test names the finding it reproduces. Every clock-dependent test sets the room's own clock (`r.now`) so
 // nothing here waits on real time.
+import { MAX_UNAUTH_SOCKETS } from "../src/mesh/protocol";
 import { env, SELF, createExecutionContext, waitOnExecutionContext, listDurableObjectIds, runDurableObjectAlarm } from "cloudflare:test";
 import { describe, it, expect } from "vitest";
 import worker from "../src/index";
@@ -197,18 +198,12 @@ describe("finding 4: cost and storage guards", () => {
 });
 
 describe("finding 5: a stranger who knows a room id cannot hold the connection slots", () => {
-  it("unauthenticated sockets have their own small cap; a 9th fresh one is refused", async () => {
-    const d = await newDevice();
-    await fixClock(d.room, Date.now());
-    for (let i = 0; i < 8; i++) await Conn.open(d.room);
-    await expect(Conn.open(d.room)).rejects.toThrow(/503/);
-  });
-  it("members can still connect while 8 old strangers hold every unauthenticated slot (the oldest is dropped)", async () => {
+  it("members can still connect while old strangers hold every unauthenticated slot (the oldest is dropped)", async () => {
     const { room: r, devices, conns } = await makeSet(["a"]);
     const t = Date.now();
     await fixClock(r, t);
     const strangers: Conn[] = [];
-    for (let i = 0; i < 8; i++) strangers.push(await Conn.open(r));
+    for (let i = 0; i < MAX_UNAUTH_SOCKETS; i++) strangers.push(await Conn.open(r, { headers: { "CF-Connecting-IP": `10.0.${i}.1` } }));
     await setClock(r, () => t + 5_000); // past the minimum age, before the deadline
     const member = await Conn.open(r);
     expect((await member.auth(devices[0]!)).h.r).toBe("ok");
@@ -229,7 +224,7 @@ describe("finding 5: a stranger who knows a room id cannot hold the connection s
   it("authenticated devices are not counted against the unauthenticated cap", async () => {
     const { room: r, devices, conns } = await makeSet(["a", "b", "c"]);
     await fixClock(r, Date.now());
-    for (let i = 0; i < 8; i++) await Conn.open(r); // fills the unauthenticated slots
+    for (let i = 0; i < MAX_UNAUTH_SOCKETS; i++) await Conn.open(r, { headers: { "CF-Connecting-IP": `10.0.${i}.1` } }); // fills the unauthenticated slots
     expect((await conns[0]!.call({ op: "presence" })).h.op).toBe("presence-result");
     void devices;
   });

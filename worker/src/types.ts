@@ -28,7 +28,6 @@ export interface Env {
   MESH_MAX_SETS?: string;
   MESH_MAX_BYTES?: string;
   MESH_MAX_CREATES_PER_HOUR?: string;
-  MESH_SWEEP_BATCH?: string; // rows the hourly sweep asks about per run (default 12; about 200 on the paid plan)
   // The relay's own rate-limit bindings (not the analytics one): connections / meetings, and set creation.
   MESH_RATE_LIMITER?: RateLimit;
   MESH_CREATE_LIMITER?: RateLimit;

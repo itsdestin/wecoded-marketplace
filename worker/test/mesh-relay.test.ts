@@ -1,6 +1,6 @@
 import { env, runInDurableObject, listDurableObjectIds } from "cloudflare:test";
 import { describe, it, expect } from "vitest";
-import { Conn, HOST, bytesOf, holdHeader, makeSet, newDevice, sign, inRoom, stubFor, rosterAdd, rosterRemove, usageOf } from "./mesh-helpers";
+import { Conn, HOST, bytesOf, holdHeader, makeSet, newDevice, sign, inRoom, stubFor, rosterAdd, rosterRemove, usageOf, charged } from "./mesh-helpers";
 import { relayAuthMessage, bytesToHex } from "../src/mesh/auth";
 import { MAX_FRAME_BYTES, MESH_PROTOCOL_VERSION } from "../src/mesh/protocol";
 import type { MeshRelayRoom } from "../src/mesh/relay-room";
@@ -184,7 +184,7 @@ describe("three devices: live pass-through, held frames, catch-up, acknowledgeme
     // partial acks do not drop anything
     await a.call({ op: "received", g: "chat:1", through: 3 });
     await b.call({ op: "received", g: "chat:1", through: 3 });
-    expect((await usageOf(a)).bytes).toBe(6000);
+    expect((await usageOf(a)).bytes).toBe(charged(6000, 3));
     // tablet comes back, fetches from its own point, acknowledges: now everyone has it, so it is deleted
     const c2 = await Conn.open(room);
     expect((await c2.auth(devices[2]!)).h.r).toBe("ok");
@@ -267,11 +267,11 @@ describe("storage accounting and ceilings", () => {
     await inRoom(d.room, (r) => { r.limits.prePairCap = 10_000; });
     const fills: string[] = [];
     // round 2: "only" is a LINE group; non-line groups keep a 10% reserve for the roster group and would be refused at 9000 (tested in mesh-relay-review2)
-    for (let i = 1; i <= 4; i++) fills.push((await a.call(holdHeader(d, "only", i, undefined, { line: true }) as any, bytesOf(2_300))).h.fill);
-    // 2300, 4600, 6900 are ok; 9200 is 92 percent of 10_000
+    for (let i = 1; i <= 4; i++) fills.push((await a.call(holdHeader(d, "only", i, undefined, { line: true }) as any, bytesOf(1_788))).h.fill);
+    // each is charged 2300: 2300, 4600, 6900 are ok; 9200 is 92 percent of 10_000
     expect(fills).toEqual(["ok", "ok", "ok", "nearly-full"]);
     // one group cannot exceed the ceiling on its own: refused, and the response says how full the set is
-    expect((await a.call(holdHeader(d, "only", 5, undefined, { line: true }) as any, bytesOf(2_300))).h).toMatchObject({ op: "over-limit", why: "group", fill: "nearly-full" });
+    expect((await a.call(holdHeader(d, "only", 5, undefined, { line: true }) as any, bytesOf(1_788))).h).toMatchObject({ op: "over-limit", why: "group", fill: "nearly-full" });
   });
 
   // WHY every group below is a LINE group (line: true): only chat lines are released under pressure; control groups are exempt (review finding 5).
@@ -389,7 +389,7 @@ describe("device removal", () => {
     await a.call(holdHeader(devices[0]!, "g1", 1) as any, bytesOf(500));
     await a.call({ op: "received", g: "g1", through: 1 });
     await b.call({ op: "received", g: "g1", through: 1 });
-    expect((await usageOf(a)).bytes).toBe(500); // c has said nothing: still held
+    expect((await usageOf(a)).bytes).toBe(charged(500)); // c has said nothing: still held
     await rosterRemove(a, devices[2]!.dev);
     expect((await usageOf(a)).bytes).toBe(0);
   });

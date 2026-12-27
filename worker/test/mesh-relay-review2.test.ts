@@ -1,6 +1,6 @@
 import { runDurableObjectAlarm } from "cloudflare:test";
 import { describe, expect, it } from "vitest";
-import { Conn, bytesOf, holdHeader, inRoom, makeSet, rosterAdd, rosterRemove, rosterRename, stubFor, newDevice, type Device, usageOf } from "./mesh-helpers";
+import { Conn, bytesOf, holdHeader, inRoom, makeSet, rosterAdd, rosterRemove, rosterRename, stubFor, newDevice, type Device, usageOf, charged } from "./mesh-helpers";
 import { CONTROL_FRAME_TTL_MS, DAY_MS } from "../src/mesh/protocol";
 import { randomHex } from "../src/mesh/auth";
 
@@ -44,7 +44,7 @@ describe("N6: per-writer quotas, per-group caps and a reserve for the roster gro
   it("one writer cannot exceed its byte quota across non-line groups, and the roster group still accepts a hold", async () => {
     const { room, devices, conns } = await makeSet(["a", "b"]);
     const [a, b] = conns as [Conn, Conn];
-    await inRoom(room, (r) => { r.limits = { ...r.limits, otherWriterBytes: 1000 }; });
+    await inRoom(room, (r) => { r.limits = { ...r.limits, otherWriterBytes: charged(1000, 2) }; });
     expect((await hold(b, devices[1]!, "j1", 400)).h.op).toBe("stored");
     expect((await hold(b, devices[1]!, "j2", 400)).h.op).toBe("stored");
     expect((await hold(b, devices[1]!, "j3", 400)).h).toMatchObject({ op: "over-limit", why: "writer" });
@@ -61,14 +61,14 @@ describe("N6: per-writer quotas, per-group caps and a reserve for the roster gro
   it("a non-line group has a byte cap of its own", async () => {
     const { room, devices, conns } = await makeSet(["a", "b"]);
     const b = conns[1]!;
-    await inRoom(room, (r) => { r.limits = { ...r.limits, otherGroupBytes: 500 }; });
+    await inRoom(room, (r) => { r.limits = { ...r.limits, otherGroupBytes: charged(500) }; });
     expect((await hold(b, devices[1]!, "j1", 300)).h.op).toBe("stored");
     expect((await hold(b, devices[1]!, "j1", 300)).h).toMatchObject({ op: "over-limit", why: "group" });
   });
   it("the roster group has a per-writer quota too", async () => {
     const { room, devices, conns } = await makeSet(["a", "b"]);
     const [a, b] = conns as [Conn, Conn];
-    await inRoom(room, (r) => { r.limits = { ...r.limits, rosterWriterBytes: 500 }; });
+    await inRoom(room, (r) => { r.limits = { ...r.limits, rosterWriterBytes: charged(500, 2) }; });
     expect((await hold(b, devices[1]!, "roster", 200)).h.op).toBe("stored");
     expect((await hold(b, devices[1]!, "roster", 200)).h.op).toBe("stored");
     expect((await hold(b, devices[1]!, "roster", 200)).h).toMatchObject({ op: "over-limit", why: "writer" });
@@ -77,7 +77,7 @@ describe("N6: per-writer quotas, per-group caps and a reserve for the roster gro
   it("junk from several writers cannot take the roster's reserve (10% of the ceiling)", async () => {
     const { room, devices, conns } = await makeSet(["a", "b", "c"]);
     const [a, b, c] = conns as [Conn, Conn, Conn];
-    await inRoom(room, (r) => { r.limits = { ...r.limits, setCap: 1000 }; });
+    await inRoom(room, (r) => { r.limits = { ...r.limits, setCap: 2600 }; });
     expect((await hold(a, devices[0]!, "j1", 450)).h.op).toBe("stored");
     expect((await hold(b, devices[1]!, "j2", 450)).h.op).toBe("stored");
     expect((await hold(c, devices[2]!, "j3", 100)).h).toMatchObject({ op: "over-limit", why: "set" });
@@ -90,10 +90,10 @@ describe("N6: per-writer quotas, per-group caps and a reserve for the roster gro
     await hold(b, devices[1]!, "chat:1", 300, { line: true });
     await hold(b, devices[1]!, "roster", 100);
     await hold(a, devices[0]!, "j1", 50);
-    expect((await usageOf(a)).bytes).toBe(850);
+    expect((await usageOf(a)).bytes).toBe(charged(850, 4));
     expect((await rosterRemove(a, devices[1]!.dev)).h.op).toBe("ok");
-    expect((await usageOf(a)).bytes).toBe(150);
-    expect(await inRoom(room, (r) => (r as any).q(`SELECT coalesce(sum(bytes),0) s FROM groups`)[0].s)).toBe(150);
+    expect((await usageOf(a)).bytes).toBe(charged(150, 2));
+    expect(await inRoom(room, (r) => (r as any).q(`SELECT coalesce(sum(bytes),0) s FROM groups`)[0].s)).toBe(charged(150, 2));
   });
 });
 
@@ -107,11 +107,11 @@ describe("dead member: control frames expire after 90 days and a returning devic
     const t = await inRoom(room, (r) => Number((r as any).q(`SELECT min(t) t FROM frames`)[0].t));
     await inRoom(room, (r) => { r.now = () => t + CONTROL_FRAME_TTL_MS; });
     await runDurableObjectAlarm(stubFor(room));
-    expect((await usageOf(a)).bytes).toBe(300);
+    expect((await usageOf(a)).bytes).toBe(charged(300, 2));
     await inRoom(room, (r) => { r.now = () => t + CONTROL_FRAME_TTL_MS + 1; });
     await runDurableObjectAlarm(stubFor(room));
     // frame 1 was written at t, frame 2 a few ms later: only frame 1 is past the period
-    expect((await usageOf(a)).bytes).toBeLessThanOrEqual(100);
+    expect((await usageOf(a)).bytes).toBeLessThanOrEqual(charged(100));
     const back = await Conn.open(room);
     expect((await back.auth(devices[1]!)).h.r).toBe("ok");
     expect((await fetchAll(back, "roster", 0))[0]!.h).toMatchObject({ op: "gap" });
@@ -123,7 +123,7 @@ describe("dead member: control frames expire after 90 days and a returning devic
     await hold(conns[0]!, devices[0]!, "roster", 200);
     await skew(room, 89 * DAY_MS);
     await runDurableObjectAlarm(stubFor(room));
-    expect((await usageOf(conns[0]!)).bytes).toBe(200);
+    expect((await usageOf(conns[0]!)).bytes).toBe(charged(200));
   });
 });
 

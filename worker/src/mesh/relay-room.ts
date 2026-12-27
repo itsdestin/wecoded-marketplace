@@ -10,7 +10,7 @@
 //
 // STATE RULE: everything that matters is in SQLite or in a socket's attachment. A hibernated
 // object is evicted and rebuilt (constructor runs again) on the next message, so the only thing
-// kept in memory is the per-connection flood counter, which is meant to be forgotten.
+// kept in memory is the flood counters and the speed limit, which are meant to be forgotten.
 //
 // LOGGING RULE: nothing in this file may log a frame body, a key, a signature, or a full id.
 // The single console call is `meshLog` below, which prints an event name and an 8-character
@@ -20,9 +20,9 @@ import {
   CHALLENGE_TTL_MS, CLOSE_AUTH_FAILED, CLOSE_BAD_MESSAGE, CLOSE_DEVICE_REMOVED, CLOSE_NOT_AUTHED,
   CLOSE_RELAY_BUSY, CLOSE_SET_ERASED, CLOSE_TOO_FAST, CLOSE_TOO_LARGE, CLOSE_VERSION_REFUSED,
   ABANDON_MS, DEVICE_HEX, FETCH_PAGE_BYTES, GROUP_TTL_MS, KEY_HEX, MAX_DEVICES, MAX_FRAME_BYTES, MAX_GROUPS,
-  MAX_MESSAGE_BYTES, MAX_SESSIONS_PER_DEVICE, MAX_SOCKETS, MAX_UNAUTH_SOCKETS, MESH_MIN_PROTOCOL_VERSION,
-  MESH_PROTOCOL_VERSION, NEARLY_FULL_FRACTION, SILENT_SOCKET_MS, NONCE_HEX, OUT_WINDOW_BYTES, PRE_PAIR_CAP_BYTES, RATE_MAX_HOLDS,
-  RATE_MAX_MESSAGES, RATE_WINDOW_MS, ROOM_HEX, SESSION_HEX, SET_CAP_BYTES,
+  MAX_MESSAGE_BYTES, MAX_SESSIONS_PER_DEVICE, MAX_SOCKETS_PER_DEVICE, MAX_UNAUTH_PER_ADDRESS, MAX_UNAUTH_SOCKETS, MESH_MIN_PROTOCOL_VERSION,
+  MESH_PROTOCOL_VERSION, NEARLY_FULL_FRACTION, SILENT_SOCKET_MS, NONCE_HEX, OUT_WINDOW_BYTES, PRE_PAIR_CAP_BYTES,
+  DAY_MS, FRAME_OVERHEAD_BYTES, RATE_MAX_MESSAGES, RATE_WINDOW_MS, SET_HOLDS_PER_DAY, SET_HOLDS_PER_WINDOW, SET_HOLD_BURST, ROOM_HEX, SESSION_HEX, SET_CAP_BYTES,
   CLOSE_MEET_ENDED, CLOSE_MEET_REFUSED, MEET_HEX, MEET_JOIN_DEADLINE_MS, MEET_LIFETIME_MS, MEET_MAX_GUEST_CONNECTS, MEET_MAX_MESSAGES,
   MEET_MAX_HOST_MESSAGE_BYTES, MEET_MAX_MESSAGE_BYTES, MEET_MAX_OPEN_PER_DEVICE, MEET_MAX_OPEN_PER_ROOM, MEET_MAX_SOCKETS, MEET_MAX_TOTAL_BYTES, MEET_OPENS_PER_DEVICE_HOUR, MEET_OPENS_PER_ROOM_HOUR, MEET_RATE_MAX_MESSAGES,
   FIRST_STATEMENT_SKEW_MS, MAX_KNOWN_KEYS, ROSTER_MAX_PER_SIGNER, ROSTER_MAX_PER_SIGNER_HOUR, ROSTER_MAX_SEEN,
@@ -32,7 +32,7 @@ import {
   type MeshFill, type MeshUsage,
 } from "./protocol";
 import { deviceIdFor, isEd25519Point, randomHex, relayAuthMessage, roomIdFor, rosterStatementMessage, verifyEd25519 } from "./auth";
-import { limiterAllows, meshMode, type MeshMode } from "./routes";
+import { addressKey, limiterAllows, meshMode, type MeshMode } from "./routes";
 import { EXEMPT_CEILING_FACTOR, PUBLIC_UNPAIRED_CAP_BYTES, RESERVE_CHUNK_BYTES, RESERVE_REPORT_MS, UNPAIRED_IDLE_ERASE_MS, ceilings, forgetRoom, markErased, recordMeet, relistLive, reportRoom, setReservation } from "./registry";
 import { closedSocket } from "./routes";
 import { meshCount } from "./metrics";
@@ -53,7 +53,7 @@ interface Att {
   aud: string;
   nonce: string | null; // outstanding challenge; cleared the moment it is used (single use)
   issuedAt: number;
-  ip: string;           // only for the set-creation limiter; dropped when auth completes
+  ip: string;           // only for the limits on unsigned sockets and set creation; dropped when auth completes
   seen?: number;        // when it last signed in or sent a message (pings are timed by the platform, not here)
   gone?: boolean;       // judged silent: announced off and being closed; nothing more is taken from it or sent to it
   // ---- pairing meeting point sockets only (the same class serves both; a meeting object is named "meet:<id>") ----
@@ -70,6 +70,7 @@ export interface MeshLimits {
   setCap: number; prePairCap: number; maxGroups: number; maxFrame: number; outWindowBytes: number;
   // Per-writer / per-group quotas (review 2, N6). Instance fields so tests can exercise them without writing hundreds of MiB.
   otherGroupBytes: number; otherWriterBytes: number; otherWriterFrames: number; rosterWriterBytes: number; rosterWriterFrames: number;
+  holdsPerWindow: number; holdBurst: number; holdsPerDay: number;
 }
 
 /** WHY the relay has NO mutual-removal policy (third review, finding 8): the app decides what two simultaneous removals mean (and may change its
@@ -101,7 +102,8 @@ export class MeshRelayRoom {
   private logTag(): string | null { return this.mode === "open" ? this.tag : this.metaText("room"); }
   // Not state: replaceable by tests, rebuilt from env on every construction.
   limits: MeshLimits = { setCap: SET_CAP_BYTES, prePairCap: PRE_PAIR_CAP_BYTES, maxGroups: MAX_GROUPS, maxFrame: MAX_FRAME_BYTES, outWindowBytes: OUT_WINDOW_BYTES,
-    otherGroupBytes: OTHER_GROUP_MAX_BYTES, otherWriterBytes: OTHER_WRITER_MAX_BYTES, otherWriterFrames: OTHER_WRITER_MAX_FRAMES, rosterWriterBytes: ROSTER_WRITER_MAX_BYTES, rosterWriterFrames: ROSTER_WRITER_MAX_FRAMES };
+    otherGroupBytes: OTHER_GROUP_MAX_BYTES, otherWriterBytes: OTHER_WRITER_MAX_BYTES, otherWriterFrames: OTHER_WRITER_MAX_FRAMES, rosterWriterBytes: ROSTER_WRITER_MAX_BYTES, rosterWriterFrames: ROSTER_WRITER_MAX_FRAMES,
+    holdsPerWindow: SET_HOLDS_PER_WINDOW, holdBurst: SET_HOLD_BURST, holdsPerDay: SET_HOLDS_PER_DAY };
   createLimiter: CreateLimiter | undefined;
   now: () => number = () => Date.now();
   // Read from env on construction; a test may replace it. Decides whether a missing/failed limiter refuses (anything but test-open).
@@ -112,7 +114,8 @@ export class MeshRelayRoom {
   // WHY in memory: a flood counter is meant to be forgotten; an object only hibernates while idle,
   // so a flooder cannot reset it by hibernating mid-flood.
   private recent = new WeakMap<WebSocket, number[]>();
-  private recentHolds = new WeakMap<WebSocket, number[]>();
+  // The set's speed limit: when its writes so far are paid off (see writeAllowed).
+  private speedPaid = 0;
   // Bytes sent to a connection in reply to fetches in the current window (finding 9): [windowStart, bytes].
   private outBytes = new WeakMap<WebSocket, [number, number]>();
 
@@ -129,7 +132,9 @@ export class MeshRelayRoom {
   // later request after an erase because tables were only created in the constructor.
   private init(): void {
     // w = the writing device and t = when it was stored (review 2): per-writer quotas, freeing a removed writer's frames, and the 90-day control expiry.
-    this.q(`CREATE TABLE IF NOT EXISTS frames(g TEXT, seq INTEGER, sz INTEGER, b BLOB, w TEXT, t INTEGER, PRIMARY KEY(g,seq)) WITHOUT ROWID`);
+    // sz = what the frame is charged (its bytes plus FRAME_OVERHEAD_BYTES). WHY not WITHOUT ROWID: that layout puts a 1 to 4 KiB frame on a page
+    // of its own, three times its charge on disk.
+    this.q(`CREATE TABLE IF NOT EXISTS frames(g TEXT, seq INTEGER, sz INTEGER, b BLOB, w TEXT, t INTEGER, PRIMARY KEY(g,seq))`);
     this.q(`CREATE TABLE IF NOT EXISTS groups(g TEXT PRIMARY KEY, next_seq INTEGER NOT NULL, bytes INTEGER NOT NULL,
             last_line_at INTEGER NOT NULL, last_touch INTEGER NOT NULL, released_through INTEGER NOT NULL,
             has_line INTEGER NOT NULL DEFAULT 0) WITHOUT ROWID`);
@@ -219,24 +224,23 @@ export class MeshRelayRoom {
     // WHY sweep first: sockets that never answered their challenge would otherwise hold a slot.
     const now = this.now();
     const closing = new Set<WebSocket>();
-    const unauth: Array<{ ws: WebSocket; issuedAt: number }> = [];
-    let authedCount = 0;
+    const unauth: Array<{ ws: WebSocket; issuedAt: number; from: string }> = [];
     for (const w of this.state.getWebSockets()) {
       // A socket that is already closing (or closed but not yet dropped from the list) holds no slot.
       if (w.readyState !== WebSocket.READY_STATE_OPEN) continue;
       const a = this.att(w);
       if (a?.gone) continue;
       if (!a || (!a.authed && now - a.issuedAt > UNAUTH_DEADLINE_MS)) { this.close(w, CLOSE_AUTH_FAILED, "challenge expired"); closing.add(w); }
-      else if (a.authed) authedCount++;
-      else unauth.push({ ws: w, issuedAt: a.issuedAt });
+      else if (!a.authed) unauth.push({ ws: w, issuedAt: a.issuedAt, from: addressKey(a.ip) });
     }
-    // WHY two caps (finding 5): a stranger who only knows the room id can hold at most the small unauthenticated
-    // cap, and that never consumes the members' 64. When it is full the OLDEST stranger (if it has had a fair
-    // chance to answer) is dropped for the newcomer, so a member can always connect.
-    if (authedCount >= MAX_SOCKETS) return new Response("relay busy", { status: 503 });
-    if (unauth.length >= MAX_UNAUTH_SOCKETS) {
-      unauth.sort((x, y) => x.issuedAt - y.issuedAt);
-      const oldest = unauth[0]!;
+    // WHY the caller's own address first (finding 5): one address at its limit costs only itself; the total is the backstop. Either way the
+    // OLDEST (if it has had a fair chance to answer) is dropped for the newcomer.
+    const ip = (request.headers.get("X-Mesh-Ip") ?? "").slice(0, 64);
+    const mine = unauth.filter((u) => u.from === addressKey(ip));
+    const crowd = mine.length >= MAX_UNAUTH_PER_ADDRESS ? mine : unauth.length >= MAX_UNAUTH_SOCKETS ? unauth : null;
+    if (crowd) {
+      crowd.sort((x, y) => x.issuedAt - y.issuedAt);
+      const oldest = crowd[0]!;
       if (now - oldest.issuedAt < UNAUTH_MIN_AGE_MS) return new Response("relay busy", { status: 503 });
       this.close(oldest.ws, CLOSE_RELAY_BUSY, "relay busy");
     }
@@ -247,7 +251,7 @@ export class MeshRelayRoom {
     const [client, server] = Object.values(pair) as [WebSocket, WebSocket];
     this.state.acceptWebSocket(server);
     const nonce = randomHex(NONCE_HEX / 2);
-    const att: Att = { authed: false, dev: "", room, aud, nonce, issuedAt: now, ip: (request.headers.get("X-Mesh-Ip") ?? "").slice(0, 64) };
+    const att: Att = { authed: false, dev: "", room, aud, nonce, issuedAt: now, ip };
     server.serializeAttachment(att);
     this.send(server, { op: "challenge", aud, nonce, v: MESH_PROTOCOL_VERSION, min: MESH_MIN_PROTOCOL_VERSION });
     // The alarm closes this socket at its deadline even if nobody ever connects again, and (if no device ever
@@ -326,6 +330,18 @@ export class MeshRelayRoom {
     list.push(now);
     store.set(ws, list);
     return list.length > max;
+  }
+
+  /** The set's one write allowance, shared by every connection: a speed limit (memory: an object only naps when idle, and the limit has
+   *  refilled by then) and an amount that refills over a day (stored). Each is one number, the time by which what has been used is paid off.
+   *  `use` spends one write; without it the question costs nothing. */
+  private writeAllowed(use: boolean): boolean {
+    const now = this.now();
+    const fast = RATE_WINDOW_MS / this.limits.holdsPerWindow, slow = DAY_MS / this.limits.holdsPerDay;
+    const speed = Math.max(this.speedPaid, now), day = Math.max(this.metaNum("day_paid"), now);
+    if (speed - now > (this.limits.holdsPerWindow - 1) * fast || day - now > (this.limits.holdBurst - 1) * slow) return false;
+    if (use) { this.speedPaid = speed + fast; this.metaSet("day_paid", day + slow); }
+    return true;
   }
 
   // ---------------------------------------------------------------- message entry
@@ -479,6 +495,11 @@ export class MeshRelayRoom {
 
     // WHY on ANY sign-in (review M3): a set whose registry row was lost or never marked connected repairs it the next time any device signs in.
     if (this.mode === "open" && !this.reportedSignIn) { this.reportedSignIn = true; this.registry({ connected: true, paired: this.metaNum("paired") === 1, bytes: this.reservedNow() }); }
+    const older = this.authedSockets().filter((s) => s.a.dev === dev).sort((x, y) => x.a.issuedAt - y.a.issuedAt);
+    for (const s of older.slice(0, Math.max(0, older.length - MAX_SOCKETS_PER_DEVICE + 1))) {
+      s.ws.serializeAttachment({ ...s.a, gone: true } satisfies Att);
+      this.close(s.ws, CLOSE_RELAY_BUSY, "too many connections from this device");
+    }
     ws.serializeAttachment({ ...a, authed: true, dev, nonce: null, ip: "", seen: this.now() } satisfies Att);
     // Throttled: at most one write an hour, not one per reconnect (rows written are billed).
     const t = this.now();
@@ -504,7 +525,8 @@ export class MeshRelayRoom {
   private setHolding(ws: WebSocket, a: Att, h: Record<string, unknown>): void {
     if (typeof h.on !== "boolean") return this.send(ws, { op: "refused", ...this.idOf(h), reason: "bad-header" });
     const changed = h.on !== this.holdingOn();
-    this.metaSet("holding_off", h.on ? 0 : 1);
+    if (changed && !this.writeAllowed(true)) return this.send(ws, { op: "over-limit", ...this.idOf(h), why: "rate" });
+    if (changed) this.metaSet("holding_off", h.on ? 0 : 1);
     this.send(ws, { op: "ok", ...this.idOf(h) });
     if (changed) this.broadcast({ op: "holding-changed", on: h.on, by: a.dev }, { exceptDev: a.dev });
   }
@@ -543,7 +565,8 @@ export class MeshRelayRoom {
    *  reservation is in hand, so a refusal, a removal or a closed socket afterwards has nothing to announce or undo. */
   private holdSync(ws: WebSocket, a: Att, h: Record<string, unknown>, payload: Uint8Array, again: { total: number; control: boolean } | null): { total: number; control: boolean } | undefined {
     const idf = this.idOf(h);
-    if (again === null && this.flood(ws, this.recentHolds, RATE_MAX_HOLDS)) return void this.send(ws, { op: "over-limit", ...idf, why: "rate" });
+    // Asked first, spent only when the frame is stored: a repeat or a refusal uses none of the allowance.
+    if (!this.writeAllowed(false)) return void this.send(ws, { op: "over-limit", ...idf, why: "rate" });
     // WHY a named refusal, never a silent drop: the sender must learn this frame was NOT held so it keeps it and offers it again later.
     // WHY the device-list group is exempt (owner's decision, 2026-12): its frames are small, already have the relay's own long keep, and a removal of a lost or stolen device must reach a device
     // that was asleep even when the remover and the super-host are both gone. The switch stops chat lines and everything else; this one group is always held.
@@ -554,7 +577,7 @@ export class MeshRelayRoom {
     // Forged sender: the relay stamps identity from the proven connection, never from a claim.
     if (h.from !== a.dev) return void this.send(ws, { op: "refused", ...idf, reason: "forged-sender" });
     const g = h.g, session = h.session, n = h.n;
-    const size = payload.byteLength;
+    const size = payload.byteLength + FRAME_OVERHEAD_BYTES; // what every ceiling, quota and total counts
     // WHY (review 2, N5): the retention class of a group the relay knows by name is fixed by that name. `line:true` on `roster` would make it releasable
     // under pressure and purgeable after 30 days, so any member could have the relay forget the roster frames. Refused, deterministically.
     const isLine = h.line === true;
@@ -620,6 +643,7 @@ export class MeshRelayRoom {
     }
 
     const seq = Number(grp.next_seq);
+    this.writeAllowed(true);
     this.q(`INSERT INTO frames(g,seq,sz,b,w,t) VALUES(?,?,?,?,?,?)`, g, seq, size, payload, a.dev, now);
     this.q(`UPDATE groups SET next_seq=?, bytes=bytes+?, last_touch=?, last_line_at=CASE WHEN ? THEN ? ELSE last_line_at END WHERE g=?`,
       seq + 1, size, now, isLine ? 1 : 0, now, g);
@@ -677,8 +701,8 @@ export class MeshRelayRoom {
     const page = isCount(h.max) ? Math.min(h.max, FETCH_PAGE_BYTES) : FETCH_PAGE_BYTES;
     let sent = 0, last = h.seq, more = false;
     // WHY not the asker's own: it has them already, and they are not waiting for it
-    for (const r of this.sql.exec(`SELECT seq, sz, b, w FROM frames WHERE g=? AND seq>? AND w<>? ORDER BY seq`, h.g, h.seq, a.dev)) {
-      const sz = Number(r.sz);
+    for (const r of this.sql.exec(`SELECT seq, b, w FROM frames WHERE g=? AND seq>? AND w<>? ORDER BY seq`, h.g, h.seq, a.dev)) {
+      const sz = (r.b as ArrayBuffer).byteLength;
       if (sent + sz > page && sent > 0) { more = true; break; }
       this.send(ws, { op: "frame", ...idf, g: h.g, seq: Number(r.seq), w: r.w === null || r.w === undefined ? null : String(r.w) }, new Uint8Array(r.b as ArrayBuffer));
       sent += sz; last = Number(r.seq);
@@ -699,8 +723,13 @@ export class MeshRelayRoom {
     if (!grp) return this.send(ws, { op: "refused", ...idf, reason: "unknown-group" });
     // A device cannot acknowledge lines that do not exist yet (that would pre-approve their deletion).
     if (h.through > Number(grp.next_seq) - 1) return this.send(ws, { op: "refused", ...idf, reason: "through-beyond-head" });
-    this.q(`INSERT INTO recv(g,dev,through) VALUES(?,?,?) ON CONFLICT(g,dev) DO UPDATE SET through=MAX(through,excluded.through)`, h.g, a.dev, h.through);
-    this.dropDelivered(h.g);
+    // WHY only a figure that moves on is written: acknowledgements are not limited by the write allowance, so a repeated one must cost no row.
+    // They can then write no more than the frames stored allow.
+    const had = this.q(`SELECT through FROM recv WHERE g=? AND dev=?`, h.g, a.dev)[0];
+    if (!had || h.through > Number(had.through)) {
+      this.q(`INSERT INTO recv(g,dev,through) VALUES(?,?,?) ON CONFLICT(g,dev) DO UPDATE SET through=excluded.through`, h.g, a.dev, h.through);
+      this.dropDelivered(h.g);
+    }
     this.send(ws, { op: "ok", ...idf });
   }
   /** WHY only devices still on the roster count: a removed device's counters never trigger or block a drop (threat model Y-10). */

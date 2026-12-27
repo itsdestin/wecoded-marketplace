@@ -4,12 +4,12 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 import worker from "../src/index";
 import wranglerToml from "../wrangler.toml?raw";
 import { runInDurableObject } from "cloudflare:test";
-import { Conn, bytesOf, holdHeader, stubFor, inRoom, joinMeeting, makeSet, newDevice, newMeetId, openMeeting, rosterRemove, sign, type Device } from "./mesh-helpers";
+import { Conn, bytesOf, holdHeader, stubFor, inRoom, joinMeeting, makeSet, newDevice, newMeetId, openMeeting, rosterRemove, sign, type Device, charged } from "./mesh-helpers";
 import { bytesToHex, randomHex } from "../src/mesh/auth";
 import { DAY_MS } from "../src/mesh/protocol";
 import { createMessage } from "../src/mesh/create";
 import { MeshRelayRoom } from "../src/mesh/relay-room";
-import { DEFAULT_SWEEP_BATCH, sweepBatch } from "../src/mesh/registry";
+import { DEFAULT_MAX_CREATES_PER_HOUR } from "../src/mesh/registry";
 import { DEFAULT_MAX_BYTES, DEFAULT_MAX_SETS, PUBLIC_UNPAIRED_CAP_BYTES, RESERVE_CHUNK_BYTES, reportRoom, sweepRegistry } from "../src/mesh/registry";
 import { _resetListedCacheForTests, addressKey, networkPrefix, stripInternalHeaders } from "../src/mesh/routes";
 import { SET_CAP_BYTES } from "../src/mesh/protocol";
@@ -81,7 +81,7 @@ describe("public mode is off unless asked for", () => {
     expect(prod).toMatch(/SHARES one counter/);
     expect(test).toMatch(/name = "MESH_RATE_LIMITER"/);                  // but the tests have them
     expect(test).toMatch(/name = "MESH_CREATE_LIMITER"/);
-    expect(wranglerToml).not.toMatch(/^invocation_logs/m);
+    expect(wranglerToml).toMatch(/^invocation_logs = false$/m);
     expect(prod.match(/^MESH_RELAY_MODE\s*=\s*"([^"]*)"/m)?.[1]).toBe("off");
     expect(prod.match(/^MESH_RELAY_ENABLED\s*=\s*"([^"]*)"/m)?.[1]).toBe("0");
   });
@@ -449,7 +449,7 @@ describe("M2: the byte budget", () => {
     await closeAll(conns);                                                               // silence: nobody connected, no further message
     const total = Number((await env.DB.prepare("SELECT bytes FROM mesh_totals").first<any>()).bytes);
     const stored = await inRoom(room, (r: any) => r.totalBytes());
-    expect(stored).toBe(40_000_000);
+    expect(stored).toBe(charged(40_000_000, 40));
     expect(total).toBeGreaterThanOrEqual(stored - PUBLIC_UNPAIRED_CAP_BYTES);            // never behind the truth (the free floor)
     expect(total % (RESERVE_CHUNK_BYTES)).toBe(0);                                          // whole chunks
     // the data is delivered/dropped while nobody is connected, then ONLY the trailing alarm runs
@@ -814,17 +814,13 @@ describe("fourth pass: the lock", () => {
       expect(calls).toEqual([]);
     }
   });
-  it("the sweep asks about 12 rows by default (safe under 50 subrequests), more only when told", async () => {
-    expect(DEFAULT_SWEEP_BATCH).toBe(12);
-    expect(sweepBatch({})).toBe(12);
-    expect(sweepBatch({ MESH_SWEEP_BATCH: "200" })).toBe(200);
-    expect(sweepBatch({ MESH_SWEEP_BATCH: "0" })).toBe(12);
-    const rooms = Array.from({ length: 20 }, (_, i) => i.toString(16).padStart(2, "0").repeat(32));
+  it("the sweep asks about as many rows as may be created in an hour, oldest first, no more", async () => {
+    const rooms = Array.from({ length: 130 }, (_, i) => i.toString(16).padStart(2, "0").repeat(32));
     for (const [i, r] of rooms.entries()) await env.DB.prepare("INSERT INTO mesh_rooms(room,created_at,last_seen,connected,paired) VALUES(?,?,?,1,0)").bind(r, 1000, 1000 + i).run();
     let asked = 0;
     const relay = { idFromName: (n: string) => n, get: () => ({ fetch: async () => { asked++; return new Response("gone"); } }) };
-    expect(await sweepRegistry(openEnv({ MESH_RELAY: relay }), Date.now())).toBe(12);
-    expect(asked).toBe(12);
+    expect(await sweepRegistry(openEnv({ MESH_RELAY: relay }), Date.now())).toBe(DEFAULT_MAX_CREATES_PER_HOUR);
+    expect(asked).toBe(DEFAULT_MAX_CREATES_PER_HOUR);
   });
   it("a failure while backing off one row does not abort the sweep", async () => {
     const rooms = ["01", "02"].map((x) => x.repeat(32));

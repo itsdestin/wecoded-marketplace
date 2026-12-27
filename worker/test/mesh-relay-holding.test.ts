@@ -1,6 +1,6 @@
 import { env, runInDurableObject, runDurableObjectAlarm } from "cloudflare:test";
 import { describe, it, expect } from "vitest";
-import { Conn, bytesOf, holdHeader, makeSet, newDevice, inRoom, stubFor, usageOf } from "./mesh-helpers";
+import { Conn, bytesOf, holdHeader, makeSet, newDevice, inRoom, stubFor, usageOf, charged } from "./mesh-helpers";
 import { MeshRelayRoom } from "../src/mesh/relay-room";
 import { DAY_MS, packMessage } from "../src/mesh/protocol";
 
@@ -33,7 +33,7 @@ describe("holding for an offline device", () => {
     const t = Date.now();
     await inRoom(room, (r) => { r.now = () => t + 30 * DAY_MS - 1000; });
     await runDurableObjectAlarm(stubFor(room));
-    expect((await usageOf(a)).bytes).toBe(500);
+    expect((await usageOf(a)).bytes).toBe(charged(500));
     await inRoom(room, (r) => { r.now = () => t + 30 * DAY_MS + 1000; });
     await runDurableObjectAlarm(stubFor(room));
     expect((await usageOf(a)).bytes).toBe(0);
@@ -50,7 +50,7 @@ describe("holding for an offline device", () => {
     const r = await a.call(holdHeader(d, "big", 2, undefined, line) as any, bytesOf(10_001));
     expect(r.h).toMatchObject({ op: "over-limit" });
     expect(r.h.why).toBe("group");
-    expect((await usageOf(a)).bytes).toBe(6000);
+    expect((await usageOf(a)).bytes).toBe(charged(6000));
   });
 
   it("survives a restart of the room: everything already answered `stored` is still there", async () => {
@@ -115,6 +115,6 @@ describe("per-set relay on/off switch", () => {
     two.conns[0]!.send({ op: "fetch-after", g: "chat:1", seq: 0, id: "f" });
     expect((await two.conns[0]!.frames("f")).map((m) => m.h.op)).toEqual(["frames-end"]);
     await two.conns[0]!.call({ op: "holding", on: false });
-    expect((await usageOf(one.conns[0]!))).toMatchObject({ holding: true, bytes: 6 });
+    expect((await usageOf(one.conns[0]!))).toMatchObject({ holding: true, bytes: charged(6) });
   });
 });
