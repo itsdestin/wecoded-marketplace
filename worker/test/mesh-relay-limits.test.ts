@@ -22,7 +22,7 @@ async function rowsWritten(room: string, fn: () => Promise<unknown>): Promise<nu
   let n = 0;
   await inRoom(room, (r: any) => {
     const exec = r.sql.exec.bind(r.sql);
-    r.sql = { exec: (text: string, ...bind: unknown[]) => { const c = exec(text, ...bind); const all = c.toArray(); n += c.rowsWritten; return { toArray: () => all, [Symbol.iterator]: () => all[Symbol.iterator]() }; } };
+    r.sql = { exec: (text: string, ...bind: unknown[]) => { const c = exec(text, ...bind); const all = c.toArray(); n += c.rowsWritten; return { rowsRead: c.rowsRead, toArray: () => all, [Symbol.iterator]: () => all[Symbol.iterator]() }; } };
   });
   await fn();
   return n;
@@ -66,17 +66,20 @@ describe("every stored message is charged what it takes on disk", () => {
 });
 
 describe("one write allowance for the whole set", () => {
-  it("is shared by its connections, and comes back with time", async () => {
+  it("is shared by its connections", async () => {
     const { room, conns: [a, b], devices: [da, db] } = await makeSet(["a", "b"]);
-    const t = Date.now();
-    await clock(room, t);
-    await inRoom(room, (r) => { r.limits.holdsPerWindow = 10; });
+    await clock(room, Date.now());
+    await inRoom(room, (r) => { r.limits.holdBurst = 10; });
     for (let n = 1; n <= 6; n++) expect((await hold(a!, da!, n)).op).toBe("stored");
     for (let n = 1; n <= 4; n++) expect((await hold(b!, db!, n)).op).toBe("stored");
     expect(await hold(b!, db!, 5)).toMatchObject({ op: "over-limit", why: "rate" });
-    await clock(room, t + 1001);
-    expect((await hold(b!, db!, 5)).op).toBe("stored");
   });
+  // the daily amount is the only limit: many devices copying at once are not held to a speed
+  it("has no speed limit of its own", async () => {
+    const { room, conns, devices } = await makeSet(["a", "b", "c", "d"]);
+    await clock(room, Date.now());
+    for (let i = 0; i < 4; i++) for (let n = 1; n <= 90; n++) expect((await hold(conns[i]!, devices[i]!, n, `chat:${i}`)).op).toBe("stored");
+  }, 30_000);
   it("a day's worth used up slows the set to the refill rate, and nothing is refused for good", async () => {
     const { room, conns: [c], devices: [d] } = await makeSet(["a", "b"]);
     const t = Date.now();
@@ -85,7 +88,7 @@ describe("one write allowance for the whole set", () => {
     for (let n = 1; n <= 5; n++) expect((await hold(c!, d!, n)).op).toBe("stored");
     expect((await hold(c!, d!, 6)).why).toBe("rate");
     // kept in storage: a room that naps does not start the day again
-    await inRoom(room, (r: any) => { r.speedTat = 0; });
+    await inRoom(room, (r: any) => { r.readRows = 0; });
     expect((await hold(c!, d!, 6)).why).toBe("rate");
     await clock(room, t + 1001);
     expect((await hold(c!, d!, 6)).op).toBe("stored");
@@ -115,9 +118,87 @@ describe("one write allowance for the whole set", () => {
     expect((await c!.call({ op: "holding", on: false })).h).toMatchObject({ op: "over-limit", why: "rate" });
     expect((await c!.call({ op: "holding", on: true })).h.op).toBe("ok"); // already on: nothing to write
   });
-  it("leaves room for a first copy: the day's allowance is far above one, the speed above three devices flat out", () => {
+  it("leaves room for a first copy: the day's allowance is far above one", () => {
     expect(SET_HOLD_BURST).toBeGreaterThanOrEqual(200_000);
     expect(SET_HOLDS_PER_DAY).toBeGreaterThanOrEqual(100_000);
+  });
+});
+
+/** `n` stored messages from `w` in `g`, put straight into the database. */
+const fill = (room: string, group: string, w: string, n: number, isLine: number) => inRoom(room, (r: any) => {
+  const sql = r.state.storage.sql;
+  for (let i = 1; i <= n; i++) sql.exec("INSERT INTO frames(g,seq,sz,b,w,t,line) VALUES(?,?,1,x'00',?,?,?)", group, i, w, Date.now(), isLine);
+  sql.exec("INSERT INTO groups VALUES(?,?,?,0,0,0,?)", group, n + 1, n, isLine);
+  sql.exec("INSERT INTO meta(k,v) VALUES('total_bytes',?) ON CONFLICT(k) DO UPDATE SET v=v+excluded.v", n);
+});
+/** Rows the room read while `fn` ran. */
+async function rowsRead(room: string, fn: () => Promise<unknown>): Promise<number> {
+  const cursors: any[] = [];
+  await inRoom(room, (r: any) => {
+    const exec = r.sql.__real ?? r.sql.exec.bind(r.sql);
+    r.sql = { __real: exec, exec: (t: string, ...b: unknown[]) => { const c = exec(t, ...b); cursors.push(c); return c; } };
+  });
+  await fn();
+  return inRoom(room, () => cursors.reduce((n, c) => n + c.rowsRead, 0));
+}
+
+describe("honest requests do not read everything that is stored", () => {
+  const N = 3000;
+  it("a fetch with nothing from anyone else", async () => {
+    const { room, conns: [a], devices: [d] } = await makeSet(["a", "b", "c"]);
+    await fill(room, g, d!.dev, N, 1);
+    const rows = await rowsRead(room, async () => expect((await a!.call({ op: "fetch-after", g, seq: 0 })).h).toMatchObject({ op: "frames-end", more: false }));
+    expect(rows).toBeLessThan(50);
+  });
+  it("an acknowledgement moving on by one", async () => {
+    const { room, conns: [, b], devices: [d] } = await makeSet(["a", "b", "c"]);
+    await fill(room, g, d!.dev, N, 1);
+    await b!.call({ op: "received", g, through: 1 });
+    const rows = await rowsRead(room, () => b!.call({ op: "received", g, through: 2 }));
+    expect(rows).toBeLessThan(50);
+  });
+  it("a new chat, and a message refused because its writer is at its quota: the writer's chat lines are not read", async () => {
+    const { room, conns: [a], devices: [d] } = await makeSet(["a", "b"]);
+    await fill(room, g, d!.dev, N, 1);
+    await fill(room, "other:x", d!.dev, 100, 0);
+    await inRoom(room, (r) => { r.limits.otherWriterFrames = 100; });
+    expect(await rowsRead(room, async () => expect((await hold(a!, d!, 1, "chat:new")).op).toBe("stored"))).toBeLessThan(50);
+    expect(await rowsRead(room, async () => expect((await hold(a!, d!, 2, "other:y", {})).why).toBe("writer"))).toBeLessThan(500);
+  });
+  it("frames from other writers are still found among the asker's own", async () => {
+    const { conns: [a, b], devices: [da, db] } = await makeSet(["a", "b"]);
+    await hold(a!, da!, 1); await hold(b!, db!, 1); await hold(a!, da!, 2); await hold(b!, db!, 2); await hold(a!, da!, 3);
+    const got = await a!.frames((a!.send({ op: "fetch-after", g, seq: 2, id: "f" }), "f"));
+    expect(got.filter((m) => m.h.op === "frame").map((m) => m.h.seq)).toEqual([4]);
+    expect(got.at(-1)!.h).toMatchObject({ op: "frames-end", last: 4, more: false });
+  });
+});
+
+describe("reading is charged to the same allowance", () => {
+  const N = 3000;
+  const set = async () => {
+    const made = await makeSet(["a", "b"]);
+    await clock(made.room, Date.now());
+    await fill(made.room, g, made.devices[0]!.dev, N, 0);
+    await inRoom(made.room, (r) => { r.limits.holdBurst = 3; r.limits.rowsPerUnit = 1000; });
+    return made;
+  };
+  // (a refused store reads the writer's own quota rows)
+  it("refused stores use it up, and then a fetch is refused too; an acknowledgement is still taken and still frees space", async () => {
+    const { room, conns: [a, b], devices: [d] } = await set();
+    await inRoom(room, (r) => { r.limits.otherWriterFrames = 10; });
+    for (let n = 1; n <= 3; n++) await hold(a!, d!, n, "other:y", {});
+    expect(await hold(a!, d!, 9, "chat:new")).toMatchObject({ op: "over-limit", why: "rate" });
+    expect((await b!.call({ op: "fetch-after", g, seq: 0 })).h).toMatchObject({ op: "over-limit", why: "rate" });
+    expect((await b!.call({ op: "received", g, through: N })).h.op).toBe("ok");
+    expect((await usageOf(b!)).bytes).toBe(0);
+  });
+  it("a device signing in with nothing left is not rung", async () => {
+    const { room, devices: [, db], conns: [, b] } = await set();
+    await b!.call({ op: "received", g, through: 1 });
+    await inRoom(room, (r: any) => { r.spend(10); });
+    const rows = await rowsRead(room, async () => { const again = await Conn.open(room); expect((await again.auth(db!)).h.r).toBe("ok"); });
+    expect(rows).toBeLessThan(100);
   });
 });
 

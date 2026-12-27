@@ -105,11 +105,11 @@ describe("flood", () => {
     // WHY a long wait: the client sees the close only after it has dispatched the replies already queued, which is slow on a busy machine.
     expect((await conns[0]!.waitClosed(20_000)).code).toBe(4008);
   }, 30_000);
-  it("answers holds beyond the set's speed with over-limit `rate` and stores no more", async () => {
+  it("answers holds beyond the set's allowance with over-limit `rate` and stores no more", async () => {
     const { room, devices, conns } = await makeSet(["a", "b"]);
     const a = conns[0]!;
-    // WHY a frozen room clock: all 130 holds must land in ONE rate window however slowly they are processed.
-    await inRoom(room, (r) => { const t = Date.now(); r.now = () => t; r.limits.holdsPerWindow = 100; });
+    // WHY a frozen room clock: nothing may refill while the 130 holds are processed.
+    await inRoom(room, (r) => { const t = Date.now(); r.now = () => t; r.limits.holdBurst = 100; });
     for (let i = 1; i <= 130; i++) a.send({ ...holdHeader(devices[0]!, "g", i), id: `h${i}` }, bytesOf(10));
     const results: string[] = [];
     for (let i = 1; i <= 130; i++) results.push((await a.waitFor((m) => m.h.id === `h${i}`, 10_000)).h.op);

@@ -10,7 +10,7 @@
 //
 // STATE RULE: everything that matters is in SQLite or in a socket's attachment. A hibernated
 // object is evicted and rebuilt (constructor runs again) on the next message, so the only thing
-// kept in memory is the flood counters and the speed limit, which are meant to be forgotten.
+// kept in memory is the flood counters and reads not yet charged (under one unit), which are fine to forget.
 //
 // LOGGING RULE: nothing in this file may log a frame body, a key, a signature, or a full id.
 // The single console call is `meshLog` below, which prints an event name and an 8-character
@@ -22,7 +22,7 @@ import {
   ABANDON_MS, DEVICE_HEX, FETCH_PAGE_BYTES, GROUP_TTL_MS, KEY_HEX, MAX_DEVICES, MAX_FRAME_BYTES, MAX_GROUPS,
   MAX_MESSAGE_BYTES, MAX_SESSIONS_PER_DEVICE, MAX_SOCKETS_PER_DEVICE, MAX_UNAUTH_PER_ADDRESS, MAX_UNAUTH_SOCKETS, MESH_MIN_PROTOCOL_VERSION,
   MESH_PROTOCOL_VERSION, NEARLY_FULL_FRACTION, SILENT_SOCKET_MS, NONCE_HEX, OUT_WINDOW_BYTES, PRE_PAIR_CAP_BYTES,
-  DAY_MS, FRAME_OVERHEAD_BYTES, RATE_MAX_MESSAGES, RATE_WINDOW_MS, SET_HOLDS_PER_DAY, SET_HOLDS_PER_WINDOW, SET_HOLD_BURST, ROOM_HEX, SESSION_HEX, SET_CAP_BYTES,
+  DAY_MS, FRAME_OVERHEAD_BYTES, RATE_MAX_MESSAGES, RATE_WINDOW_MS, SET_HOLDS_PER_DAY, SET_HOLD_BURST, SET_ROWS_READ_PER_UNIT, ROOM_HEX, SESSION_HEX, SET_CAP_BYTES,
   CLOSE_MEET_ENDED, CLOSE_MEET_REFUSED, MEET_HEX, MEET_JOIN_DEADLINE_MS, MEET_LIFETIME_MS, MEET_MAX_GUEST_CONNECTS, MEET_MAX_MESSAGES,
   MEET_MAX_HOST_MESSAGE_BYTES, MEET_MAX_MESSAGE_BYTES, MEET_MAX_OPEN_PER_DEVICE, MEET_MAX_OPEN_PER_ROOM, MEET_MAX_SOCKETS, MEET_MAX_TOTAL_BYTES, MEET_OPENS_PER_DEVICE_HOUR, MEET_OPENS_PER_ROOM_HOUR, MEET_RATE_MAX_MESSAGES,
   FIRST_STATEMENT_SKEW_MS, MAX_KNOWN_KEYS, ROSTER_MAX_PER_SIGNER, ROSTER_MAX_PER_SIGNER_HOUR, ROSTER_MAX_SEEN,
@@ -70,7 +70,7 @@ export interface MeshLimits {
   setCap: number; prePairCap: number; maxGroups: number; maxFrame: number; outWindowBytes: number;
   // Per-writer / per-group quotas (review 2, N6). Instance fields so tests can exercise them without writing hundreds of MiB.
   otherGroupBytes: number; otherWriterBytes: number; otherWriterFrames: number; rosterWriterBytes: number; rosterWriterFrames: number;
-  holdsPerWindow: number; holdBurst: number; holdsPerDay: number;
+  holdBurst: number; holdsPerDay: number; rowsPerUnit: number;
 }
 
 /** WHY the relay has NO mutual-removal policy (third review, finding 8): the app decides what two simultaneous removals mean (and may change its
@@ -103,7 +103,7 @@ export class MeshRelayRoom {
   // Not state: replaceable by tests, rebuilt from env on every construction.
   limits: MeshLimits = { setCap: SET_CAP_BYTES, prePairCap: PRE_PAIR_CAP_BYTES, maxGroups: MAX_GROUPS, maxFrame: MAX_FRAME_BYTES, outWindowBytes: OUT_WINDOW_BYTES,
     otherGroupBytes: OTHER_GROUP_MAX_BYTES, otherWriterBytes: OTHER_WRITER_MAX_BYTES, otherWriterFrames: OTHER_WRITER_MAX_FRAMES, rosterWriterBytes: ROSTER_WRITER_MAX_BYTES, rosterWriterFrames: ROSTER_WRITER_MAX_FRAMES,
-    holdsPerWindow: SET_HOLDS_PER_WINDOW, holdBurst: SET_HOLD_BURST, holdsPerDay: SET_HOLDS_PER_DAY };
+    holdBurst: SET_HOLD_BURST, holdsPerDay: SET_HOLDS_PER_DAY, rowsPerUnit: SET_ROWS_READ_PER_UNIT };
   createLimiter: CreateLimiter | undefined;
   now: () => number = () => Date.now();
   // Read from env on construction; a test may replace it. Decides whether a missing/failed limiter refuses (anything but test-open).
@@ -114,8 +114,8 @@ export class MeshRelayRoom {
   // WHY in memory: a flood counter is meant to be forgotten; an object only hibernates while idle,
   // so a flooder cannot reset it by hibernating mid-flood.
   private recent = new WeakMap<WebSocket, number[]>();
-  // The set's speed limit: when its writes so far are paid off (see writeAllowed).
-  private speedPaid = 0;
+  // Rows read and not yet charged (see chargeReads).
+  private readRows = 0;
   // Bytes sent to a connection in reply to fetches in the current window (finding 9): [windowStart, bytes].
   private outBytes = new WeakMap<WebSocket, [number, number]>();
 
@@ -134,7 +134,7 @@ export class MeshRelayRoom {
     // w = the writing device and t = when it was stored (review 2): per-writer quotas, freeing a removed writer's frames, and the 90-day control expiry.
     // sz = what the frame is charged (its bytes plus FRAME_OVERHEAD_BYTES). WHY not WITHOUT ROWID: that layout puts a 1 to 4 KiB frame on a page
     // of its own, three times its charge on disk.
-    this.q(`CREATE TABLE IF NOT EXISTS frames(g TEXT, seq INTEGER, sz INTEGER, b BLOB, w TEXT, t INTEGER, PRIMARY KEY(g,seq))`);
+    this.q(`CREATE TABLE IF NOT EXISTS frames(g TEXT, seq INTEGER, sz INTEGER, b BLOB, w TEXT, t INTEGER, line INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(g,seq))`);
     this.q(`CREATE TABLE IF NOT EXISTS groups(g TEXT PRIMARY KEY, next_seq INTEGER NOT NULL, bytes INTEGER NOT NULL,
             last_line_at INTEGER NOT NULL, last_touch INTEGER NOT NULL, released_through INTEGER NOT NULL,
             has_line INTEGER NOT NULL DEFAULT 0) WITHOUT ROWID`);
@@ -164,13 +164,17 @@ export class MeshRelayRoom {
     // meeting object holds the actual pipe. Kept for an hour so the per-room hourly cap can count them.
     this.q(`CREATE TABLE IF NOT EXISTS meets(m TEXT PRIMARY KEY, created INTEGER NOT NULL, expires INTEGER NOT NULL, opener TEXT NOT NULL DEFAULT '') WITHOUT ROWID`);
     this.q(`CREATE INDEX IF NOT EXISTS rentries_signer ON rentries(signer, t)`);
-    this.q(`CREATE INDEX IF NOT EXISTS frames_w ON frames(w)`);
+    // WHY these columns: a writer's quota and a fetch's "has anyone else written" are answered from the index, without reading the writer's chat lines or the asker's own frames.
+    this.q(`CREATE INDEX IF NOT EXISTS frames_w ON frames(w, line, g, seq, sz)`);
   }
 
   private ensureInit(): void { if (!this.tablesReady) { this.init(); this.tablesReady = true; } }
 
   private q(text: string, ...bind: unknown[]): Record<string, any>[] {
-    return this.sql.exec(text, ...(bind as any[])).toArray() as Record<string, any>[];
+    const cursor = this.sql.exec(text, ...(bind as any[]));
+    const rows = cursor.toArray() as Record<string, any>[];
+    this.readRows += cursor.rowsRead;
+    return rows;
   }
   private metaNum(k: string, d = 0): number { const r = this.q(`SELECT v FROM meta WHERE k=?`, k); return r.length ? Number(r[0]!.v) : d; }
   private metaText(k: string): string | null { const r = this.q(`SELECT v FROM meta WHERE k=?`, k); return r.length ? String(r[0]!.v) : null; }
@@ -332,16 +336,21 @@ export class MeshRelayRoom {
     return list.length > max;
   }
 
-  /** The set's one write allowance, shared by every connection: a speed limit (memory: an object only naps when idle, and the limit has
-   *  refilled by then) and an amount that refills over a day (stored). Each is one number, the time by which what has been used is paid off.
-   *  `use` spends one write; without it the question costs nothing. */
+  /** The set's one allowance, shared by every connection: an amount that refills over a day. Stored as one number, the time by which what has been
+   *  used is paid off. `use` spends one unit; without it the question costs nothing. */
   private writeAllowed(use: boolean): boolean {
     const now = this.now();
-    const fast = RATE_WINDOW_MS / this.limits.holdsPerWindow, slow = DAY_MS / this.limits.holdsPerDay;
-    const speed = Math.max(this.speedPaid, now), day = Math.max(this.metaNum("day_paid"), now);
-    if (speed - now > (this.limits.holdsPerWindow - 1) * fast || day - now > (this.limits.holdBurst - 1) * slow) return false;
-    if (use) { this.speedPaid = speed + fast; this.metaSet("day_paid", day + slow); }
+    if (Math.max(this.metaNum("day_paid"), now) - now > (this.limits.holdBurst - 1) * (DAY_MS / this.limits.holdsPerDay)) return false;
+    if (use) this.spend(1);
     return true;
+  }
+  private spend(units: number): void { this.metaSet("day_paid", Math.max(this.metaNum("day_paid"), this.now()) + units * (DAY_MS / this.limits.holdsPerDay)); }
+  /** Reading is charged too, a whole unit at a time, so ordinary use writes nothing for it. It may run into debt: the request has already happened. */
+  private chargeReads(): void {
+    const units = Math.floor(this.readRows / this.limits.rowsPerUnit);
+    if (!units || !this.tablesReady) return;
+    this.readRows -= units * this.limits.rowsPerUnit;
+    this.spend(units);
   }
 
   // ---------------------------------------------------------------- message entry
@@ -393,6 +402,7 @@ export class MeshRelayRoom {
       meshLog(`handler-error:${e instanceof Error ? e.name : "unknown"}`, this.logTag());
       this.close(ws, 1011, "relay error");
     } finally {
+      try { this.chargeReads(); } catch (e) { meshLog(`charge-error:${e instanceof Error ? e.name : "unknown"}`, this.logTag()); }
       // WHY nothing at all outside public mode (second-review M1): no storage read, no database call, so the earlier modes behave exactly as before
       // (and an object erased while this handler ran is not touched).
       if (this.mode === "open") {
@@ -506,14 +516,15 @@ export class MeshRelayRoom {
     if (t - this.metaNum("last_connect", 0) > 3_600_000) this.metaSet("last_connect", t);
     await this.arm();
     this.send(ws, { op: "auth-result", r: "ok", created, usage: this.usage(), devices: this.activeDevices(), ...this.idOf(h) });
-    this.ringUnread(ws, dev);
+    // WHY not on an empty allowance: fetches are refused then, and signing in again and again must not read without limit
+    if (this.writeAllowed(false)) this.ringUnread(ws, dev);
     this.reapSilent();
     this.announcePresence(dev, "on");
   }
   /** Ring a device that has just signed in for each group that holds another device's frames it has not acknowledged, newest first: the doorbells it missed while it was away. WHY only groups it has acknowledged before: a
    *  device with a thousand chats would otherwise have to read them all to find the one with a new line, and a device that has read nothing yet (a first copy) is not rung at all and keeps its own order. */
   private ringUnread(ws: WebSocket, dev: string): void {
-    const rows = this.q(`SELECT gr.g g, gr.next_seq n FROM groups gr JOIN recv r ON r.g=gr.g AND r.dev=? WHERE EXISTS(SELECT 1 FROM frames f WHERE f.g=gr.g AND f.seq>r.through AND f.w<>r.dev) ORDER BY gr.last_touch DESC LIMIT ?`, dev, MAX_RINGS_AT_SIGN_IN);
+    const rows = this.q(`SELECT gr.g g, gr.next_seq n FROM groups gr JOIN recv r ON r.g=gr.g AND r.dev=? WHERE gr.next_seq-1>r.through AND EXISTS(SELECT 1 FROM frames f WHERE f.g=gr.g AND f.seq>r.through AND f.w<>r.dev) ORDER BY gr.last_touch DESC LIMIT ?`, dev, MAX_RINGS_AT_SIGN_IN);
     for (const r of rows) this.send(ws, { op: "doorbell", g: String(r.g), seq: Number(r.n) - 1 });
   }
   private rosterRowCount(): number { return Number(this.q(`SELECT count(*) n FROM roster`)[0]!.n); }
@@ -596,9 +607,10 @@ export class MeshRelayRoom {
     const insertGroup = () => {
       // The class is decided here, once (has_line is never updated afterwards).
       this.q(`INSERT INTO groups(g,next_seq,bytes,last_line_at,last_touch,released_through,has_line) VALUES(?,?,?,?,?,?,?)`, g, 1, 0, now, now, 0, isLine ? 1 : 0);
+      this.metaSet("groups_n", this.metaNum("groups_n") + 1); // kept, not counted: groups are never deleted
     };
     if (!grp) {
-      if (Number(this.q(`SELECT count(*) n FROM groups`)[0]!.n) >= this.limits.maxGroups) return void this.send(ws, { op: "over-limit", ...idf, why: "groups" });
+      if (this.metaNum("groups_n") >= this.limits.maxGroups) return void this.send(ws, { op: "over-limit", ...idf, why: "groups" });
       grp = { next_seq: 1, bytes: 0, has_line: isLine ? 1 : 0 };
       if (this.mode === "open") newGroup = true; else insertGroup(); // public mode inserts only once the reservation is in hand
     }
@@ -610,9 +622,10 @@ export class MeshRelayRoom {
     if (!isLine) {
       const roster = control;
       if (!roster && Number(grp.bytes) + size > this.limits.otherGroupBytes) return void this.send(ws, { op: "over-limit", ...idf, why: "group", fill: this.fillOf(this.totalBytes()) });
+      // (a writer's non-line frames only, from the index: its chat lines are not read)
       const own = roster
-        ? this.q(`SELECT coalesce(sum(sz),0) b, count(*) n FROM frames WHERE w=? AND g=?`, a.dev, g)[0]!
-        : this.q(`SELECT coalesce(sum(f.sz),0) b, count(*) n FROM frames f JOIN groups gr ON gr.g=f.g WHERE f.w=? AND gr.has_line=0 AND f.g NOT IN (${CONTROL_GROUPS.map(() => "?").join(",")})`, a.dev, ...CONTROL_GROUPS)[0]!;
+        ? this.q(`SELECT coalesce(sum(sz),0) b, count(*) n FROM frames WHERE w=? AND line=0 AND g=?`, a.dev, g)[0]!
+        : this.q(`SELECT coalesce(sum(sz),0) b, count(*) n FROM frames WHERE w=? AND line=0 AND g NOT IN (${CONTROL_GROUPS.map(() => "?").join(",")})`, a.dev, ...CONTROL_GROUPS)[0]!;
       const maxBytes = roster ? this.limits.rosterWriterBytes : this.limits.otherWriterBytes;
       const maxFrames = roster ? this.limits.rosterWriterFrames : this.limits.otherWriterFrames;
       if (Number(own.b) + size > maxBytes || Number(own.n) + 1 > maxFrames) return void this.send(ws, { op: "over-limit", ...idf, why: "writer", fill: this.fillOf(this.totalBytes()) });
@@ -644,7 +657,7 @@ export class MeshRelayRoom {
 
     const seq = Number(grp.next_seq);
     this.writeAllowed(true);
-    this.q(`INSERT INTO frames(g,seq,sz,b,w,t) VALUES(?,?,?,?,?,?)`, g, seq, size, payload, a.dev, now);
+    this.q(`INSERT INTO frames(g,seq,sz,b,w,t,line) VALUES(?,?,?,?,?,?,?)`, g, seq, size, payload, a.dev, now, isLine ? 1 : 0);
     this.q(`UPDATE groups SET next_seq=?, bytes=bytes+?, last_touch=?, last_line_at=CASE WHEN ? THEN ? ELSE last_line_at END WHERE g=?`,
       seq + 1, size, now, isLine ? 1 : 0, now, g);
     this.metaSet("total_bytes", this.totalBytes() + size);
@@ -693,20 +706,27 @@ export class MeshRelayRoom {
     const idf = this.idOf(h);
     if (!isGroupName(h.g) || !isCount(h.seq)) return this.send(ws, { op: "refused", ...idf, reason: "bad-header" });
     // WHY (finding 9): a member could otherwise pull 4 MiB per request, 300 requests per window, on 64 connections.
-    if (!this.outBudgetLeft(ws)) return this.send(ws, { op: "over-limit", ...idf, why: "rate" });
-    const g = this.q(`SELECT released_through FROM groups WHERE g=?`, h.g)[0];
+    if (!this.outBudgetLeft(ws) || !this.writeAllowed(false)) return this.send(ws, { op: "over-limit", ...idf, why: "rate" });
+    const g = this.q(`SELECT released_through, has_line FROM groups WHERE g=?`, h.g)[0];
     if (!g) return this.send(ws, { op: "frames-end", ...idf, g: h.g, more: false, empty: true });
     if (h.seq < Number(g.released_through)) return this.send(ws, { op: "gap", ...idf, g: h.g, through: Number(g.released_through) });
     // WHY the app may ask for less: everything it is sent after this reply waits behind it on a slow link. The first frame always goes, so it cannot stall.
     const page = isCount(h.max) ? Math.min(h.max, FETCH_PAGE_BYTES) : FETCH_PAGE_BYTES;
     let sent = 0, last = h.seq, more = false;
-    // WHY not the asker's own: it has them already, and they are not waiting for it
-    for (const r of this.sql.exec(`SELECT seq, b, w FROM frames WHERE g=? AND seq>? AND w<>? ORDER BY seq`, h.g, h.seq, a.dev)) {
+    // WHY not the asker's own: it has them already, and they are not waiting for it.
+    // WHY the span first (one index look per other writer): with nothing from anyone else, the asker's own frames are never read.
+    const span = this.q(`SELECT min(lo) lo, max(hi) hi FROM (SELECT
+        (SELECT seq FROM frames WHERE w=d.dev AND line=?1 AND g=?2 AND seq>?3 ORDER BY seq LIMIT 1) lo,
+        (SELECT seq FROM frames WHERE w=d.dev AND line=?1 AND g=?2 ORDER BY seq DESC LIMIT 1) hi
+      FROM roster d WHERE d.dev<>?4)`, Number(g.has_line), h.g, h.seq, a.dev)[0]!;
+    const found = this.sql.exec(`SELECT seq, b, w FROM frames WHERE g=? AND seq>=? AND seq<=? AND w<>? ORDER BY seq`, h.g, span.lo ?? 1, span.lo === null ? 0 : span.hi, a.dev);
+    for (const r of found) {
       const sz = (r.b as ArrayBuffer).byteLength;
       if (sent + sz > page && sent > 0) { more = true; break; }
       this.send(ws, { op: "frame", ...idf, g: h.g, seq: Number(r.seq), w: r.w === null || r.w === undefined ? null : String(r.w) }, new Uint8Array(r.b as ArrayBuffer));
       sent += sz; last = Number(r.seq);
     }
+    this.readRows += found.rowsRead;
     this.chargeOut(ws, sent);
     // WHY told back: an acknowledgement lost with its connection is noticed by comparing, and sent again, at the next read.
     const had = Number(this.q(`SELECT through FROM recv WHERE g=? AND dev=?`, h.g, a.dev)[0]?.through ?? 0);
@@ -723,22 +743,22 @@ export class MeshRelayRoom {
     if (!grp) return this.send(ws, { op: "refused", ...idf, reason: "unknown-group" });
     // A device cannot acknowledge lines that do not exist yet (that would pre-approve their deletion).
     if (h.through > Number(grp.next_seq) - 1) return this.send(ws, { op: "refused", ...idf, reason: "through-beyond-head" });
-    // WHY only a figure that moves on is written: acknowledgements are not limited by the write allowance, so a repeated one must cost no row.
-    // They can then write no more than the frames stored allow.
+    // WHY only a figure that moves on is written: acknowledgements are taken even with the allowance empty (or everything would be sent again),
+    // so a repeated one must cost no row. They can then write no more than the frames stored allow.
     const had = this.q(`SELECT through FROM recv WHERE g=? AND dev=?`, h.g, a.dev)[0];
     if (!had || h.through > Number(had.through)) {
       this.q(`INSERT INTO recv(g,dev,through) VALUES(?,?,?) ON CONFLICT(g,dev) DO UPDATE SET through=excluded.through`, h.g, a.dev, h.through);
-      this.dropDelivered(h.g);
+      this.dropDelivered(h.g, Number(had?.through ?? 0), h.through);
     }
     this.send(ws, { op: "ok", ...idf });
   }
-  /** WHY only devices still on the roster count: a removed device's counters never trigger or block a drop (threat model Y-10). */
-  private dropDelivered(g: string): void {
-    const which = `FROM frames WHERE g=? AND NOT EXISTS (SELECT 1 FROM roster d LEFT JOIN recv r ON r.g=frames.g AND r.dev=d.dev
-      WHERE d.removed=0 AND d.dev<>frames.w AND coalesce(r.through,0)<frames.seq)`;
-    const sz = Number(this.q(`SELECT coalesce(sum(sz),0) s ${which}`, g)[0]!.s);
+  /** WHY only devices still on the roster count: a removed device's counters never trigger or block a drop (threat model Y-10).
+   *  `after`..`through` is what one acknowledgement newly covers: nothing outside it can have become droppable. A removal passes no bounds. */
+  private dropDelivered(g: string, after = 0, through = Number.MAX_SAFE_INTEGER): void {
+    const gone = this.q(`DELETE FROM frames WHERE g=? AND seq>? AND seq<=? AND NOT EXISTS (SELECT 1 FROM roster d LEFT JOIN recv r ON r.g=frames.g AND r.dev=d.dev
+      WHERE d.removed=0 AND d.dev<>frames.w AND coalesce(r.through,0)<frames.seq) RETURNING sz`, g, after, through);
+    const sz = gone.reduce((n, r) => n + Number(r.sz), 0);
     if (!sz) return;
-    this.q(`DELETE ${which}`, g);
     this.q(`UPDATE groups SET bytes=bytes-? WHERE g=?`, sz, g);
     this.metaSet("total_bytes", Math.max(0, this.totalBytes() - sz));
   }
