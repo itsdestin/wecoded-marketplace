@@ -123,6 +123,9 @@ export class MeshRelayRoom {
   private readRows = 0;
   // Rows written and refusals that no spent unit has covered yet (see settle), and what is not yet taken off the portion in hand (see record).
   private unpaid = 0;
+  private refusing = false;
+  /** The day on which neither the set's part nor the spare had anything left (kept in memory: after an eviction the registry is simply asked again). */
+  private dry = 0;
   private dayWrites = 0;
   private dayReads = 0;
   // Bytes sent to a connection in reply to fetches in the current window (finding 9): [windowStart, bytes].
@@ -301,7 +304,7 @@ export class MeshRelayRoom {
   private send(ws: WebSocket, header: object, payload?: ArrayBuffer | Uint8Array | null): void {
     // send() throws if the peer is mid-close; one dead socket must never strand a broadcast loop.
     const op = (header as { op?: string }).op;
-    if (op === "refused" || op === "over-limit") this.unpaid++; // a refusal costs a little too
+    if (op === "refused" || op === "over-limit" || op === "error") this.refusing = true;
     try { ws.send(packMessage(header, payload)); } catch { /* peer gone */ }
   }
   private close(ws: WebSocket, code: number, reason: string): void {
@@ -388,6 +391,12 @@ export class MeshRelayRoom {
   /** Charges what a message wrote beyond the units it already spent. */
   private settle(): void {
     if (!this.tablesReady) return;
+    const s = this.mode === "open" ? this.dayState() : null;
+    // WHY a refusal writes nothing: there is then nothing to reserve for it. What it read stays in memory and is charged with the next real write,
+    // and so do reads once nothing more can be had today (or a full portion is owed and the registry is silent).
+    const refused = this.refusing;
+    this.refusing = false;
+    if (!this.dayWrites && (refused || (s && s.left <= 0 && (this.dry === s.day || s.left <= -PORTION_MAX_ROWS)))) return;
     this.chargeReads();
     const units = Math.floor(this.unpaid / ROWS_PER_UNIT);
     if (units > 0) this.spend(units);
@@ -406,7 +415,7 @@ export class MeshRelayRoom {
   private mayStore(): boolean { return this.writeAllowed(false) && (this.mode !== "open" || this.dayState().left > 0); }
   /** Takes what was written off the portion in hand, at once and before this event ends: a room is evicted when idle and forgets. */
   private record(): void {
-    if (this.mode !== "open" || (!this.dayWrites && this.dayReads < READS_PER_ROW_WRITTEN)) return;
+    if (this.mode !== "open" || !this.dayWrites) return;
     const s = this.dayState();
     s.left -= this.dayWrites + Math.floor(this.dayReads / READS_PER_ROW_WRITTEN) + 1; // (+1: this record itself)
     this.dayReads %= READS_PER_ROW_WRITTEN;
@@ -418,7 +427,7 @@ export class MeshRelayRoom {
   private async reserve(): Promise<void> {
     const room = this.tablesReady ? this.metaText("room") : null;
     const s = room ? this.dayState() : null;
-    if (!room || !s || s.left > 0 || (s.shut && s.spared)) return;
+    if (!room || !s || s.left > 0 || this.dry === s.day || (s.shut && s.spared)) return;
     const young = this.metaNum("paired") !== 1 || this.now() - this.metaNum("born", this.now()) < YOUNG_SET_MS;
     const take = (pot: Pot, rows: number) => this.bounded(takeWrites(this.env, s.day, room, pot, rows, ceilings(this.env).writes));
     try {
@@ -430,6 +439,7 @@ export class MeshRelayRoom {
         if (!s.spared && (await take("spare", SPARE_ROWS_PER_SET - s.left))) got = SPARE_ROWS_PER_SET - s.left;
         s.spared = 1;
       }
+      if (!got) { this.dry = s.day; return; }
       s.left += got; s.drawn += got;
       this.saveDay(s);
     } catch { /* the registry did not answer: nothing is reserved, so nothing new is stored; the next message asks again */ }
@@ -466,7 +476,8 @@ export class MeshRelayRoom {
         if (m.op !== "auth") return this.close(ws, CLOSE_NOT_AUTHED, "authenticate first");
         return await this.handleAuth(ws, a, m.header);
       }
-      if (this.mode === "open" && STORING.has(m.op)) await this.locked(() => this.reserve());
+      // (any other message only once what was written since has run up a portion's worth unreserved)
+      if (this.mode === "open" && (STORING.has(m.op) || this.dayState().left <= -PORTION_MIN_ROWS)) await this.locked(() => this.reserve());
       // WHY re-checked on every message: a device removed while connected must lose its voice at once,
       // even if the close we sent has not landed yet (threat model R-5: "within one round trip").
       const row = this.q(`SELECT removed FROM roster WHERE dev=?`, a.dev)[0];
@@ -997,8 +1008,8 @@ export class MeshRelayRoom {
     this.recordEntry(entry, signer, kind, target, seen);
     this.recordStatement({ kind, signer, target, targetKey: null, entry, seen, at: h.at, sig: h.sig });
     this.q(`UPDATE roster SET removed=1 WHERE dev=?`, target);
-    // WHY the remover's own: nobody else, least of all the removed device, can use up what carries the removal to the rest.
-    this.metaSet(`spare:${signer}`, SPARE_HOLDS_PER_REMOVAL);
+    // WHY each member left has its own: whichever of them makes the new key has to get it out, and none can use up another's.
+    for (const d of this.activeDevices()) this.metaSet(`spare:${d}`, SPARE_HOLDS_PER_REMOVAL);
     // Its acknowledgements must not count for or against dropping frames any more.
     this.q(`DELETE FROM recv WHERE dev=?`, target);
     this.q(`DELETE FROM senders WHERE dev=?`, target);

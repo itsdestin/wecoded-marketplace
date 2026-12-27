@@ -102,7 +102,7 @@ describe("the parts of the day", () => {
 });
 
 describe("removing a device with everything used up", () => {
-  it("goes through, and only the device that removed may carry it on", async () => {
+  it("goes through, and each member left may carry it on, to a limit of its own", async () => {
     const set = await makeSet(["a", "b", "c"]);
     await publicRoom(set.room, 1000, true);
     const [a, b] = [holder(set.conns[0]!, set.devices[0]!), holder(set.conns[1]!, set.devices[1]!)];
@@ -111,11 +111,53 @@ describe("removing a device with everything used up", () => {
     expect((await rosterRename(set.conns[0]!)).h).toMatchObject({ op: "refused", reason: "roster-rate-limited" });
     expect(await a("roster", false)).toMatchObject({ op: "over-limit", why: "rate" });
     expect((await rosterRemove(set.conns[0]!, set.devices[2]!.dev)).h.op).toBe("ok");
-    expect(await b("roster", false)).toMatchObject({ op: "over-limit", why: "rate" });
+    expect((await b("roster", false)).op).toBe("stored");
     let n = 1000;
     const carry = () => set.conns[0]!.call({ op: "hold", g: "roster", from: set.devices[0]!.dev, session: "cd".repeat(16), n: ++n }, new Uint8Array(10)).then((m) => m.h.op);
     for (let i = 0; i < SPARE_HOLDS_PER_REMOVAL; i++) expect(await carry()).toBe("stored");
     expect(await carry()).toBe("over-limit");
+  }, 60_000);
+});
+
+describe("a refusal", () => {
+  it("writes nothing, of whatever kind, with a portion in hand or with nothing left", async () => {
+    const set = await makeSet(["a", "b"]);
+    await publicRoom(set.room, 100_000, true);
+    const [c, d, other] = [set.conns[0]!, set.devices[0]!, set.devices[1]!];
+    const hold = (extra: object = {}) => c.call({ op: "hold", g: "chat:1", from: d.dev, session: "ab".repeat(16), n: 5000, ...extra }, new Uint8Array(10));
+    expect((await hold()).h.op).toBe("stored");                      // a portion is in hand
+    await inRoom(set.room, (r) => { r.__rows = 0; const real = r.wrote.bind(r); r.wrote = (n: number) => { r.__rows += n; real(n); }; });
+    const all = async () => {
+      const answers = [
+        await hold({ from: other.dev }), await hold({ n: "x" }), await hold({ g: "" }),
+        await c.call({ op: "fetch-after", g: "x", seq: -1 }), await c.call({ op: "received", g: "x", seq: -1 }), await c.call({ op: "drop", g: "x" }),
+        await c.call({ op: "holding", on: "maybe" }), await c.call({ op: "pass", g: "x", to: "zz" }, new Uint8Array(1)), await c.call({ op: "no-such-thing" }),
+        await c.call({ op: "meet-open", m: "zz" }),
+        await c.call({ op: "roster-put", kind: "rename", signer: d.dev, target: d.dev, entry: "00".repeat(32), seen: [], at: 1, sig: "00".repeat(64) }),
+      ];
+      for (const x of answers) expect(["refused", "over-limit", "error"]).toContain(x.h.op);
+    };
+    const rows = () => inRoom(set.room, (r) => r.__rows as number);
+    await all();
+    expect(await rows()).toBe(0);
+    await inRoom(set.room, (r) => { r.limits.holdBurst = 1; r.spend(50); r.unpaid = r.dayWrites = r.__rows = 0; });
+    for (let i = 0; i < 30; i++) expect((await hold({ n: 6000 + i })).h).toMatchObject({ op: "over-limit", why: "rate" });
+    expect((await rosterRename(c)).h.op).toBe("refused");
+    await all();
+    expect(await rows()).toBe(0);
+  });
+  it("writes nothing once the relay's day has nothing more for the set, reads included", async () => {
+    const set = await makeSet(["a", "b"]);
+    await publicRoom(set.room, 1000, true);
+    const hold = holder(set.conns[0]!, set.devices[0]!);
+    await untilRefused(hold);
+    await hold();
+    const state = () => inRoom(set.room, (r) => [r.dayState(), r.metaNum("day_paid")]);
+    const [before, all] = [await state(), await written("main")];
+    for (let i = 0; i < 40; i++) expect((await hold()).op).toBe("over-limit");
+    for (let i = 0; i < 40; i++) await set.conns[0]!.call({ op: "fetch-after", g: "chat:1", seq: 0 });
+    expect(await state()).toEqual(before);
+    expect(await written("main")).toBe(all);
   }, 60_000);
 });
 
@@ -152,13 +194,6 @@ describe("what one set is charged", () => {
     expect(await stored()).toBeGreaterThan(before);
     await inRoom(set.room, (r) => { r.limits.holdBurst = 1; r.spend(5); });
     expect((await rosterRename(set.conns[0]!)).h).toMatchObject({ op: "refused", reason: "roster-rate-limited" });
-  });
-  it("refusals are charged", async () => {
-    const set = await makeSet(["a", "b"]);
-    const owed = () => inRoom(set.room, (r) => r.metaNum("day_paid") as number);
-    const before = await owed();
-    for (let i = 0; i < 60; i++) await set.conns[0]!.call({ op: "hold", g: "x", from: set.devices[1]!.dev, session: "ab".repeat(16), n: 1 }, new Uint8Array(1));
-    expect(await owed()).toBeGreaterThan(before);
   });
   it("an erased set leaves the list and gets its marker in one step", async () => {
     await listed("gone", 1);
