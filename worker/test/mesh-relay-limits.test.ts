@@ -194,13 +194,25 @@ describe("reading is charged to the same allowance", () => {
     expect((await usageOf(b!)).bytes).toBe(0);
   });
   // clean-ups and acknowledgements are charged after the fact, so the total owed needs a ceiling of its own
-  it("a set never owes more than the full allowance: one refilled unit is enough again", async () => {
+  it("what a set owes has a ceiling: the full allowance and one large request", async () => {
     const { room, conns: [c], devices: [d] } = await makeSet(["a", "b"]);
     const t = Date.now();
     await clock(room, t);
     await inRoom(room, (r: any) => { r.limits.holdBurst = 3; r.limits.holdsPerDay = 86_400; r.spend(1000); });
     expect((await hold(c!, d!, 1)).why).toBe("rate");
-    await clock(room, t + 1001);
+    await clock(room, t + 8001);
+    expect((await hold(c!, d!, 1)).why).toBe("rate");
+    await clock(room, t + 9001);
+    expect((await hold(c!, d!, 1)).op).toBe("stored");
+  });
+  it("a request that costs more than what was left is still paid for in full", async () => {
+    const { room, conns: [c], devices: [d] } = await makeSet(["a", "b"]);
+    const t = Date.now();
+    await clock(room, t);
+    await inRoom(room, (r: any) => { r.limits.holdBurst = 3; r.limits.holdsPerDay = 86_400; r.spend(2); r.spend(8); });
+    await clock(room, t + 7001);
+    expect((await hold(c!, d!, 1)).why).toBe("rate");
+    await clock(room, t + 8001);
     expect((await hold(c!, d!, 1)).op).toBe("stored");
   });
   it("a device signing in with nothing left is not rung", async () => {

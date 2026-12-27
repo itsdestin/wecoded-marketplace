@@ -344,10 +344,11 @@ export class MeshRelayRoom {
     if (use) this.spend(1);
     return true;
   }
-  /** WHY capped at one full allowance: reads and acknowledgements are charged after the fact, and without a ceiling what is owed could keep honest devices out long after the cause is gone. */
+  /** WHY capped: reads and acknowledgements are charged after the fact, and without a ceiling what is owed could keep honest devices out long after the cause is gone.
+   *  The room above one full allowance is for the most a single request reads, so that it is still paid for. */
   private spend(units: number): void {
     const unit = DAY_MS / this.limits.holdsPerDay, now = this.now();
-    this.metaSet("day_paid", Math.min(Math.max(this.metaNum("day_paid"), now) + units * unit, now + this.limits.holdBurst * unit));
+    this.metaSet("day_paid", Math.min(Math.max(this.metaNum("day_paid"), now) + units * unit, now + (this.limits.holdBurst + 8) * unit));
   }
   /** Reading is charged too, a whole unit at a time, so ordinary use writes nothing for it. It may run into debt: the request has already happened. */
   private chargeReads(): void {
