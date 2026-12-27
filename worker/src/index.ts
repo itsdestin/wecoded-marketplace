@@ -73,6 +73,10 @@ const strictCors = cors({
   credentials: false,
 });
 
+// The phone apps' pages post this themselves, from addresses that are not on the list above (one of which browsers
+// report as "null"). Safe for any origin: it needs no sign-in, and the answer says only whether it was stored.
+const aiReplyReportCors = cors({ origin: "*", allowMethods: ["POST"], allowHeaders: ["Content-Type"], credentials: false });
+
 // Which paths are public reads. Anything not listed falls through to strict.
 function isPublicReadPath(path: string): boolean {
   if (path === "/stats") return true;
@@ -107,6 +111,7 @@ app.use("*", async (c, next) => {
     if (origin === "https://youcoded.ai") c.header("Access-Control-Allow-Origin", origin);
     return next();
   }
+  if (c.req.path === "/reports/ai-reply") return aiReplyReportCors(c, next);
   // For OPTIONS preflight, the browser sets `Access-Control-Request-Method`
   // to the actual upcoming method. Honor that to dispatch correctly — without
   // it, a preflight for `GET /stats` arrives as `OPTIONS /stats` and the
@@ -128,7 +133,12 @@ app.onError((err, c) => {
     if ((c.req.path === "/site-analytics/start" || c.req.path === "/site-analytics/update") && c.req.header("Origin") === "https://youcoded.ai") response.headers.set("Access-Control-Allow-Origin", "https://youcoded.ai");
     return response;
   };
-  if (err instanceof HTTPException) return siteCors(err.getResponse());
+  if (err instanceof HTTPException) {
+    const response = siteCors(err.getResponse());
+    // Thrown responses skip the CORS middleware's headers; without this the app cannot tell "too many" from "offline".
+    if (c.req.path === "/reports/ai-reply") response.headers.set("Access-Control-Allow-Origin", "*");
+    return response;
+  }
   const message = err instanceof Error ? err.message : "internal error";
   // Full detail always goes to the server log.
   console.error("worker onError:", message);

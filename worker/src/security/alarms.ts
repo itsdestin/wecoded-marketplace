@@ -141,7 +141,7 @@ export async function sendAlarms(
 // KV key: reports created before this time (unix seconds) have been announced.
 const REPORTS_ANNOUNCED_KEY = "report-alert:announced-before";
 
-// One push for the item reports filed since the last delivered one: a count, never what or who.
+// One push for the item and AI-reply reports filed since the last delivered one: a count, never what or who.
 export async function sendReportAlert(env: AlarmEnv, now: number, fetchImpl: typeof fetch = fetch): Promise<void> {
   // Without somewhere to remember what was sent, every hour would repeat the whole queue.
   if (!env.CATALOG_KV) return console.error("report alert skipped: no KV binding");
@@ -149,11 +149,15 @@ export async function sendReportAlert(env: AlarmEnv, now: number, fetchImpl: typ
   // A minute behind, so a report still being written cannot land behind the mark.
   const until = now - 60;
   const row = await env.DB.prepare(
-    "SELECT COUNT(*) AS n FROM item_reports WHERE resolved_at IS NULL AND created_at >= ? AND created_at < ?"
-  ).bind(since, until).first<{ n: number }>();
-  if (!row?.n) return;
+    `SELECT (SELECT COUNT(*) FROM item_reports WHERE resolved_at IS NULL AND created_at >= ?1 AND created_at < ?2) AS items,
+            (SELECT COUNT(*) FROM ai_reply_reports WHERE resolved_at IS NULL AND created_at >= ?1 AND created_at < ?2) AS replies`
+  ).bind(since, until).first<{ items: number; replies: number }>();
+  if (!row || row.items + row.replies === 0) return;
 
-  const title = `New marketplace reports: ${row.n}`;
+  const title = [
+    row.items ? `New marketplace reports: ${row.items}` : "",
+    row.replies ? `New reports of AI replies: ${row.replies}` : "",
+  ].filter(Boolean).join(". ");
   const sent = await sendAlarms(env, [
     { key: "item-reports", priority: "default", heading: "YouCoded reports", title, detail: title },
   ], fetchImpl);
