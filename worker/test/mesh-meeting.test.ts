@@ -232,7 +232,7 @@ describe("meeting point: hostile parties", () => {
     await t.host.waitFor("meet-relay");
     const dump = await meetObj(t.m, (r) => JSON.stringify({ meta: r.q(`SELECT k,v FROM meta`), tables: r.q(`SELECT name FROM sqlite_master`), frames: r.q(`SELECT count(*) n FROM frames`), roster: r.q(`SELECT count(*) n FROM roster`) }));
     expect(dump).not.toContain("PAKE-MESSAGE-MARKER");
-    expect(JSON.parse(dump).meta.map((x: any) => x.k).sort()).toEqual(["meet_bytes", "meet_created", "meet_gen", "meet_guests", "meet_id", "meet_msgs", "meet_room", "meet_ticket"]);
+    expect(JSON.parse(dump).meta.map((x: any) => x.k).sort()).toEqual(["meet_bytes", "meet_created", "meet_gen", "meet_guests", "meet_id", "meet_msgs", "meet_room", "meet_ticket", "schema"]);
     expect(JSON.parse(dump).roster[0].n).toBe(0);
     expect(JSON.parse(dump).frames[0].n).toBe(0);
   });

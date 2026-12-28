@@ -37,6 +37,7 @@ import { deviceIdFor, isEd25519Point, randomHex, relayAuthMessage, relayMemberMe
 import { addressKey, limiterAllows, meshMode, type MeshMode } from "./routes";
 import { EXEMPT_CEILING_FACTOR, PUBLIC_UNPAIRED_CAP_BYTES, RESERVE_CHUNK_BYTES, RESERVE_REPORT_MS, UNPAIRED_IDLE_ERASE_MS, ceilings, forgetRoom, markErased, recordMeet, relistLive, reportRoom, setReservation, takeWrites } from "./registry";
 import { closedSocket } from "./routes";
+import { upgradeTables } from "./schema";
 import { meshCount } from "./metrics";
 
 /** The only logging in the relay. Event name + 8-character room prefix, nothing else. */
@@ -142,43 +143,7 @@ export class MeshRelayRoom {
 
   // WHY a method: erase() drops every table but the object stays alive; the prototype hung every
   // later request after an erase because tables were only created in the constructor.
-  private init(): void {
-    // w = the writing device and t = when it was stored (review 2): per-writer quotas, freeing a removed writer's frames, and the 90-day control expiry.
-    // sz = what the frame is charged (its bytes plus FRAME_OVERHEAD_BYTES). WHY not WITHOUT ROWID: that layout puts a 1 to 4 KiB frame on a page
-    // of its own, three times its charge on disk.
-    this.q(`CREATE TABLE IF NOT EXISTS frames(g TEXT, seq INTEGER, sz INTEGER, b BLOB, w TEXT, t INTEGER, line INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(g,seq))`);
-    this.q(`CREATE TABLE IF NOT EXISTS groups(g TEXT PRIMARY KEY, next_seq INTEGER NOT NULL, bytes INTEGER NOT NULL,
-            last_line_at INTEGER NOT NULL, last_touch INTEGER NOT NULL, released_through INTEGER NOT NULL,
-            has_line INTEGER NOT NULL DEFAULT 0) WITHOUT ROWID`);
-    // WHY has_line (review finding 5): the 30-day rule and set-full release are about CHAT LINES. A group becomes a line group on its first
-    // `line:true` hold; a group that never had one (the roster group, other control traffic) is a control group, which neither rule may touch.
-    this.q(`CREATE TABLE IF NOT EXISTS recv(g TEXT, dev TEXT, through INTEGER NOT NULL, PRIMARY KEY(g,dev)) WITHOUT ROWID`);
-    // A removed device keeps its row (removed=1) as a ban, so it cannot simply be re-added (threat model R-6, partly).
-    this.q(`CREATE TABLE IF NOT EXISTS roster(dev TEXT PRIMARY KEY, sign_key TEXT NOT NULL, added_at INTEGER NOT NULL, removed INTEGER NOT NULL DEFAULT 0) WITHOUT ROWID`);
-    // Per-sender numbering for duplicate/replay refusal. Key is (device, run session): the app picks a
-    // fresh random session on every start and counts from 1 (T5 C4), so a restart can never look like a replay.
-    this.q(`CREATE TABLE IF NOT EXISTS senders(dev TEXT, session TEXT, last_n INTEGER NOT NULL, last_at INTEGER NOT NULL, PRIMARY KEY(dev,session)) WITHOUT ROWID`);
-    // No declared type on v: it holds both numbers and the room id text.
-    this.q(`CREATE TABLE IF NOT EXISTS meta(k TEXT PRIMARY KEY, v) WITHOUT ROWID`);
-    // Signed roster changes the relay has accepted (review finding 8): just ids, so the relay can check a new statement's
-    // stated ancestry. rseen = the statement's `seen` list; rintro = the entry that introduced each device.
-    this.q(`CREATE TABLE IF NOT EXISTS rentries(id TEXT PRIMARY KEY, signer TEXT NOT NULL, kind TEXT NOT NULL, target TEXT NOT NULL, t INTEGER NOT NULL DEFAULT 0) WITHOUT ROWID`);
-    // WHY t (review finding 4): the per-device hourly limit counts accepted statements by the relay's own clock. t=0 marks the creator's
-    // genesis placeholder, which is not a statement and never counts.
-    this.q(`CREATE TABLE IF NOT EXISTS rseen(id TEXT NOT NULL, sid TEXT NOT NULL, PRIMARY KEY(id,sid)) WITHOUT ROWID`);
-    this.q(`CREATE TABLE IF NOT EXISTS rintro(dev TEXT PRIMARY KEY, entry TEXT NOT NULL) WITHOUT ROWID`);
-    // WHY (a removed device must be able to learn it was removed, even when the device that removed it joined after its last visit): every accepted add and remove statement, exactly as its signer put it, in the order
-    // the relay accepted them. Statements are plain signed data (the device list entries themselves are sealed and the relay cannot read them), so a removed device can check, with signatures alone and the keys it
-    // already trusts, that its remover was admitted by a chain of members and then signed its removal. Handed back ONLY to the removed device itself (after it proved its key) and only up to its own removal.
-    // Public data only: ids, public keys, a time and signatures. Adds are at most MAX_KNOWN_KEYS and removals at most that many, so the whole history is small.
-    this.q(`CREATE TABLE IF NOT EXISTS rstmts(seq INTEGER PRIMARY KEY, entry TEXT NOT NULL, kind TEXT NOT NULL, signer TEXT NOT NULL, target TEXT NOT NULL, target_key TEXT, seen TEXT NOT NULL, at INTEGER NOT NULL, sig TEXT NOT NULL)`);
-    // Pairing meetings this ROOM has opened (opened only by an authenticated member). The meeting id itself is the key; the
-    // meeting object holds the actual pipe. Kept for an hour so the per-room hourly cap can count them.
-    this.q(`CREATE TABLE IF NOT EXISTS meets(m TEXT PRIMARY KEY, created INTEGER NOT NULL, expires INTEGER NOT NULL, opener TEXT NOT NULL DEFAULT '') WITHOUT ROWID`);
-    this.q(`CREATE INDEX IF NOT EXISTS rentries_signer ON rentries(signer, t)`);
-    // WHY these columns: a writer's quota and a fetch's "has anyone else written" are answered from the index, without reading the writer's chat lines or the asker's own frames.
-    this.q(`CREATE INDEX IF NOT EXISTS frames_w ON frames(w, line, g, seq, sz)`);
-  }
+  private init(): void { upgradeTables(this.state.storage, (text, ...bind) => this.q(text, ...bind)); }
 
   private ensureInit(): void { if (!this.tablesReady) { this.init(); this.tablesReady = true; } }
 
